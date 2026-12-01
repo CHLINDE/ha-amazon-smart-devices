@@ -174,9 +174,9 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
                 endpoints = await AlexaSmartHomeClient(self._api).async_list_endpoints()
             except Exception as err:  # noqa: BLE001 - mapped to a form error
                 key = _error_key(err)
-                # In one-shot mode the password is only checked now; send the
-                # user back to the screen where it can be corrected.
-                if key == "invalid_auth" and isinstance(self._login, OneShotLogin):
+                # One-shot login clears the password after each attempt.
+                # A new attempt requires fresh credentials.
+                if isinstance(self._login, OneShotLogin):
                     return self._async_back_to_credentials(key)
                 errors["base"] = key
             else:

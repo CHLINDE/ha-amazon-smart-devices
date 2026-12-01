@@ -200,7 +200,17 @@ class OneShotLogin:
 
     async def async_submit_otp(self, otp_code: str) -> dict[str, Any]:
         """Run the library's single-call interactive login."""
-        return await self._api.login.login_mode_interactive(otp_code.strip())
+        try:
+            return await self._api.login.login_mode_interactive(otp_code.strip())
+        finally:
+            # Clear the password after the login attempt.
+            state = getattr(self._api, "_session_state_data", None)
+            if state is not None and hasattr(state, "_login_password"):
+                state._login_password = ""  # noqa: SLF001
+            else:
+                _LOGGER.warning(
+                    "Unable to clear password: unsupported session state layout"
+                )
 
 
 def create_login(api: AmazonEchoApi) -> TwoStepLogin | OneShotLogin:

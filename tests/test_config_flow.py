@@ -146,11 +146,24 @@ async def test_wrong_code_retry(
     mock_login.async_submit_credentials.assert_awaited_once()  # not re-sent
 
 
-async def test_one_shot_fallback_bad_password_returns_to_first_screen(
-    hass: HomeAssistant, mock_echo_api: MagicMock, mock_client: MagicMock
+@pytest.mark.parametrize(
+    ("side_effect", "error"),
+    [
+        (CannotAuthenticate("x"), "invalid_auth"),
+        (InvalidOtp("x"), "invalid_otp"),
+        (CannotConnect("x"), "cannot_connect"),
+        (RuntimeError("x"), "unknown"),
+    ],
+)
+async def test_one_shot_fallback_error_returns_to_first_screen(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    side_effect: Exception,
+    error: str,
 ) -> None:
-    """Fallback mode checks the password with the code; route errors back."""
-    mock_echo_api.login.login_mode_interactive.side_effect = CannotAuthenticate("x")
+    """Fallback mode requires fresh credentials after a failed attempt."""
+    mock_echo_api.login.login_mode_interactive.side_effect = side_effect
     with patch(
         "custom_components.amazon_smart_devices.config_flow.create_login",
         side_effect=OneShotLogin,
@@ -162,7 +175,7 @@ async def test_one_shot_fallback_bad_password_returns_to_first_screen(
         assert result["step_id"] == "otp"
         result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
         assert result["step_id"] == "user"
-        assert result["errors"] == {"base": "invalid_auth"}
+        assert result["errors"] == {"base": error}
 
         mock_echo_api.login.login_mode_interactive.side_effect = None
         result = await hass.config_entries.flow.async_configure(

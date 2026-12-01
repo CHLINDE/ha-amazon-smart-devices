@@ -207,3 +207,48 @@ async def test_password_cleared_on_credentials_error(
         await two_step.async_submit_credentials()
 
     assert api._session_state_data.login_password == ""
+
+
+async def test_one_shot_password_cleared_after_success() -> None:
+    """Keep the password until OTP submission and clear it afterwards."""
+    api = _api([])
+    api.login.login_mode_interactive = AsyncMock(return_value={"ok": 1})
+    one_shot = OneShotLogin(api)
+
+    assert api._session_state_data.login_password == "test-password"
+
+    await one_shot.async_submit_credentials()
+
+    assert api._session_state_data.login_password == "test-password"
+    api.login.login_mode_interactive.assert_not_called()
+
+    result = await one_shot.async_submit_otp("123456")
+
+    assert result == {"ok": 1}
+    assert api._session_state_data.login_password == ""
+    api.login.login_mode_interactive.assert_awaited_once_with("123456")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CannotAuthenticate("Invalid credentials"),
+        RuntimeError("Unexpected login error"),
+    ],
+)
+async def test_one_shot_password_cleared_on_error(
+    error: Exception,
+) -> None:
+    """Clear the stored password even when one-shot login fails."""
+    api = _api([])
+    api.login.login_mode_interactive = AsyncMock(side_effect=error)
+    one_shot = OneShotLogin(api)
+
+    await one_shot.async_submit_credentials()
+
+    assert api._session_state_data.login_password == "test-password"
+
+    with pytest.raises(type(error)):
+        await one_shot.async_submit_otp("123456")
+
+    assert api._session_state_data.login_password == ""
