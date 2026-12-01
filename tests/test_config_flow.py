@@ -14,6 +14,9 @@ from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.amazon_smart_devices.config_flow import (
+    AmazonSmartDevicesConfigFlow,
+)
 from custom_components.amazon_smart_devices.const import CONF_LOGIN_DATA, DOMAIN
 from custom_components.amazon_smart_devices.login import (
     CaptchaRequired,
@@ -267,3 +270,28 @@ async def test_reauth_wrong_account(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_account"
     assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+
+
+async def test_failed_credentials_do_not_retain_login_objects(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """Retain login objects only after successful credential submission."""
+    flow = AmazonSmartDevicesConfigFlow()
+    flow.hass = hass
+
+    mock_login.async_submit_credentials.side_effect = CannotConnect("x")
+
+    with pytest.raises(CannotConnect):
+        await flow._async_start_login(TEST_USERNAME, "pw")
+
+    assert flow._api is None
+    assert flow._login is None
+
+    mock_login.async_submit_credentials.side_effect = None
+
+    await flow._async_start_login(TEST_USERNAME, "pw")
+
+    assert flow._api is mock_echo_api
+    assert flow._login is mock_login

@@ -102,14 +102,26 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         ties the code page to the cookies set by the password post.
         """
         self._username = username
-        self._api = AmazonEchoApi(
-            aiohttp_client.async_create_clientsession(self.hass),
-            username,
-            password,
-            save_data=AmazonSaveDataConfig(path=Path(self.hass.config.path(DOMAIN))),
-        )
-        self._login = create_login(self._api)
-        await self._login.async_submit_credentials()
+        self._api = None
+        self._login = None
+
+        try:
+            api = AmazonEchoApi(
+                aiohttp_client.async_create_clientsession(self.hass),
+                username,
+                password,
+                save_data=AmazonSaveDataConfig(
+                    path=Path(self.hass.config.path(DOMAIN))
+                ),
+            )
+        finally:
+            del password
+
+        login = create_login(api)
+        await login.async_submit_credentials()
+
+        self._api = api
+        self._login = login
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
