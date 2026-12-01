@@ -79,7 +79,12 @@ def _error_key(err: Exception) -> str:
     for exc_type, key in _ERROR_KEYS:
         if isinstance(err, exc_type):
             return key
-    LOGGER.exception("Unexpected error during Amazon login", exc_info=err)
+
+    # Log only the exception type to avoid exposing sensitive login data.
+    LOGGER.error(
+        "Unexpected error during Amazon login (%s)",
+        type(err).__name__,
+    )
     return "unknown"
 
 

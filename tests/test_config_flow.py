@@ -295,3 +295,33 @@ async def test_failed_credentials_do_not_retain_login_objects(
 
     assert flow._api is mock_echo_api
     assert flow._login is mock_login
+
+
+async def test_unexpected_login_error_does_not_log_secrets(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_login: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ensure unexpected login errors do not expose credentials."""
+    password = "test-secret-password"
+    token = "test-secret-token"
+    otp = "test-secret-otp"
+
+    mock_login.async_submit_credentials.side_effect = RuntimeError(
+        f"password={password}, token={token}, otp={otp}"
+    )
+
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "unknown"}
+
+    assert password not in caplog.text
+    assert token not in caplog.text
+    assert otp not in caplog.text
+
+    assert "Unexpected error during Amazon login (RuntimeError)" in caplog.text
