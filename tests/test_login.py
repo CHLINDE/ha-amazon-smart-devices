@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aioamazondevices.exceptions import CannotAuthenticate
+from aioamazondevices.http_wrapper import AmazonSessionStateData
 from bs4 import BeautifulSoup
 import pytest
 from yarl import URL
@@ -84,10 +85,10 @@ def _api(responses: list[tuple[BeautifulSoup, Any]]) -> MagicMock:
     login._register_device_capabilities = AsyncMock()
     login.obtain_account_customer_id = AsyncMock()
     api._http_wrapper.session_request = AsyncMock(side_effect=responses)
-    api._session_state_data = SimpleNamespace(
-        domain="com",
-        retail_site_url=URL("https://www.amazon.com/"),
-        login_stored_data={},
+    api._session_state_data = AmazonSessionStateData(
+        login_site="https://www.amazon.com",
+        login_email="user@example.com",
+        login_password="test-password",
     )
     return api
 
@@ -103,7 +104,11 @@ async def test_two_step_happy_path() -> None:
     api.login._oauth_login = AsyncMock(return_value=(URL("x"), soup(OTP_PAGE)))
     two_step = TwoStepLogin(api)
 
+    assert api._session_state_data.login_password == "test-password"
+
     await two_step.async_submit_credentials()
+
+    assert api._session_state_data.login_password == ""  # cleared after use
     api._http_wrapper.session_request.assert_not_called()  # no code sent yet
 
     data = await two_step.async_submit_otp(" 123456 ")
@@ -179,3 +184,26 @@ async def test_create_login_falls_back_on_drift() -> None:
     api.login.login_mode_interactive.assert_not_called()
     assert await fallback.async_submit_otp(" 42 ") == {"ok": 1}
     api.login.login_mode_interactive.assert_awaited_once_with("42")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidCredentials("Invalid credentials"),
+        RuntimeError("Unexpected login error"),
+    ],
+)
+async def test_password_cleared_on_credentials_error(
+    error: Exception,
+) -> None:
+    """Clear the stored password even when credentials submission fails."""
+    api = _api([])
+    api.login._oauth_login = AsyncMock(side_effect=error)
+    two_step = TwoStepLogin(api)
+
+    assert api._session_state_data.login_password == "test-password"
+
+    with pytest.raises(type(error)):
+        await two_step.async_submit_credentials()
+
+    assert api._session_state_data.login_password == ""

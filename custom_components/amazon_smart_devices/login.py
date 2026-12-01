@@ -119,15 +119,20 @@ class TwoStepLogin:
         Mirrors the first half of ``_login_mode_interactive_oauth``,
         including its retry in Japanese when Amazon serves a captcha.
         """
-        login = self._api.login
-        self._verifier = login._create_code_verifier()  # noqa: SLF001
-        _, soup = await login._oauth_login(self._verifier)  # noqa: SLF001
-        if soup.find("form", id="cvf-aamation-challenge-form"):
-            _LOGGER.debug("Captcha challenge found, retrying with Japanese")
-            _, soup = await login._oauth_login(  # noqa: SLF001
-                self._verifier, registration_language="ja_JP"
-            )
-        self._otp_page = _classify_after_password(soup)
+        try:
+            login = self._api.login
+            self._verifier = login._create_code_verifier()  # noqa: SLF001
+            _, soup = await login._oauth_login(self._verifier)  # noqa: SLF001
+            if soup.find("form", id="cvf-aamation-challenge-form"):
+                _LOGGER.debug("Captcha challenge found, retrying with Japanese")
+                _, soup = await login._oauth_login(  # noqa: SLF001
+                    self._verifier, registration_language="ja_JP"
+                )
+            self._otp_page = _classify_after_password(soup)
+        finally:
+            # The password is no longer needed after the credentials step.
+            state = self._api._session_state_data  # noqa: SLF001
+            state._login_password = ""  # noqa: SLF001
 
     async def async_submit_otp(self, otp_code: str) -> dict[str, Any]:
         """Post the code and finish device registration; return login data.
