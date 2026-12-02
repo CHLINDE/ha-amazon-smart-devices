@@ -12,10 +12,10 @@ payloads to disk:
      features, properties, live values), and in the legacy ``/api/phoenix``
      tree (capability configuration)?
 
-Usage (any machine with Python >= 3.12, not necessarily the Pi):
+Usage (any machine with Python >= 3.13, not necessarily the Pi):
 
     python3 -m venv .venv && . .venv/bin/activate
-    pip install "aioamazondevices>=16,<17"
+    pip install "aioamazondevices==18.0.4"
     python scripts/discover.py --email you@example.com
 
 You are prompted for your password; once Amazon accepts it you are asked for
@@ -50,7 +50,7 @@ try:
     from aioamazondevices.structures import AmazonSaveDataConfig
     from aiohttp import ClientSession
 except ImportError:
-    sys.exit('Missing dependency. Run: pip install "aioamazondevices>=16,<17"')
+    sys.exit('Missing dependency. Run: pip install "aioamazondevices==18.0.4"')
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "custom_components" / "amazon_smart_devices"

@@ -32,14 +32,15 @@ from aioamazondevices.exceptions import CannotAuthenticate
 if TYPE_CHECKING:
     from aioamazondevices.api import AmazonEchoApi
     from bs4 import BeautifulSoup
+    from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
 
 # AST fingerprint of AmazonLogin.{login_mode_interactive,
-# _login_mode_interactive_oauth, _oauth_login}. Identical in aioamazondevices
-# 16.0.0 through 16.5.0. Update after re-checking this module against a new
-# library release; tests/test_login.py fails loudly when it drifts.
-MIRRORED_LOGIN_FINGERPRINT = "ffa42b14e50975e7"
+# _login_mode_interactive_oauth, _oauth_login} in aioamazondevices 18.0.4.
+# Update after re-checking this module against a new library release;
+# tests/test_login.py fails loudly when it drifts.
+MIRRORED_LOGIN_FINGERPRINT = "fa1943deb8be4af4"
 _FINGERPRINTED = (
     "login_mode_interactive",
     "_login_mode_interactive_oauth",
@@ -112,6 +113,7 @@ class TwoStepLogin:
         self._api = api
         self._verifier: bytes | None = None
         self._otp_page: BeautifulSoup | None = None
+        self._otp_url: URL | None = None
 
     async def async_submit_credentials(self) -> None:
         """Post email + password; succeed only if Amazon shows the code page.
@@ -122,13 +124,14 @@ class TwoStepLogin:
         try:
             login = self._api.login
             self._verifier = login._create_code_verifier()  # noqa: SLF001
-            _, soup = await login._oauth_login(self._verifier)  # noqa: SLF001
+            otp_url, soup = await login._oauth_login(self._verifier)  # noqa: SLF001
             if soup.find("form", id="cvf-aamation-challenge-form"):
                 _LOGGER.debug("Captcha challenge found, retrying with Japanese")
-                _, soup = await login._oauth_login(  # noqa: SLF001
+                otp_url, soup = await login._oauth_login(  # noqa: SLF001
                     self._verifier, registration_language="ja_JP"
                 )
             self._otp_page = _classify_after_password(soup)
+            self._otp_url = otp_url
         finally:
             # The password is no longer needed after the credentials step.
             state = self._api._session_state_data  # noqa: SLF001
@@ -141,14 +144,16 @@ class TwoStepLogin:
         rest of ``login_mode_interactive``. On a wrong code Amazon serves the
         code page again; it is kept so the user can simply retry.
         """
-        if self._otp_page is None or self._verifier is None:
+        if self._otp_page is None or self._otp_url is None or self._verifier is None:
             raise CannotAuthenticate("Credentials step has not completed")
 
         login = self._api.login
         wrapper = self._api._http_wrapper  # noqa: SLF001
         state = self._api._session_state_data  # noqa: SLF001
 
-        method, url = login._get_request_from_soup(self._otp_page)  # noqa: SLF001
+        method, url = login._get_request_from_soup(  # noqa: SLF001
+            self._otp_page, self._otp_url
+        )
         inputs = login._get_inputs_from_soup(self._otp_page)  # noqa: SLF001
         inputs["otpCode"] = otp_code.strip()
         inputs["mfaSubmit"] = "Submit"
@@ -161,6 +166,7 @@ class TwoStepLogin:
         if auth_code is None:
             if soup.find("input", id=OTP_INPUT_ID):
                 self._otp_page = soup
+                self._otp_url = resp.url
                 raise InvalidOtp("Amazon rejected the one-time code")
             raise CannotAuthenticate("No authorization code after code page")
 
@@ -179,6 +185,7 @@ class TwoStepLogin:
             {"site": state.retail_site_url.human_repr().rstrip("/")}
         )
         self._otp_page = None
+        self._otp_url = None
         return state.login_stored_data
 
 

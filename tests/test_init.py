@@ -8,11 +8,11 @@ from aioamazondevices.exceptions import CannotAuthenticate, CannotConnect
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.components.diagnostics import (
+from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.diagnostics import (
     get_diagnostics_for_config_entry,
 )
-from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
+from pytest_homeassistant.typing import ClientSessionGenerator
 
 from custom_components.amazon_smart_devices.api import AlexaGraphQLError, DeviceKind
 from custom_components.amazon_smart_devices.const import DOMAIN
@@ -33,7 +33,10 @@ async def test_setup_registers_device(
     assert config_entry.state is ConfigEntryState.LOADED
 
     mock_echo_api.login.login_mode_stored_data.assert_awaited_once()
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, THERMO_ID)})
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, THERMO_ID),
+        config_entry.entry_id,
+    )
     assert device is not None
     assert device.name == "Hallway Thermostat"
     assert device.manufacturer == "Amazon"

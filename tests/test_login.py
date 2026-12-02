@@ -26,7 +26,7 @@ from custom_components.amazon_smart_devices.login import (
     login_fingerprint,
 )
 
-OTP_PAGE = """<form name="signIn" method="post" action="https://www.amazon.com/ap/signin">
+OTP_PAGE = """<form name="signIn" method="post" action="signin">
 <input type="hidden" name="appActionToken" value="tok">
 <input id="auth-mfa-otpcode" name="otpCode"></form>"""
 PASSWORD_PAGE = """<div id="auth-error-message-box">Your password is incorrect</div>
@@ -101,7 +101,9 @@ async def test_two_step_happy_path() -> None:
     """Credentials, then code, then the library's registration sequence."""
     landing = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=AUTH"
     api = _api([(soup(""), _resp(landing))])
-    api.login._oauth_login = AsyncMock(return_value=(URL("x"), soup(OTP_PAGE)))
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/mfa"), soup(OTP_PAGE))
+    )
     two_step = TwoStepLogin(api)
 
     assert api._session_state_data.login_password == "test-password"
@@ -134,7 +136,10 @@ async def test_two_step_captcha_retries_in_japanese_then_succeeds() -> None:
     """Mirror the library: captcha -> retry with ja_JP once."""
     api = _api([])
     api.login._oauth_login = AsyncMock(
-        side_effect=[(URL("x"), soup(CAPTCHA_PAGE)), (URL("x"), soup(OTP_PAGE))]
+        side_effect=[
+            (URL("https://www.amazon.com/ap/mfa"), soup(CAPTCHA_PAGE)),
+            (URL("https://www.amazon.com/ap/mfa"), soup(OTP_PAGE)),
+        ]
     )
     await TwoStepLogin(api).async_submit_credentials()
     assert api.login._oauth_login.await_args_list[1].kwargs == {
@@ -148,11 +153,13 @@ async def test_two_step_wrong_code_then_retry() -> None:
     landing = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=AUTH"
     api = _api(
         [
-            (soup(retry_page), _resp("https://www.amazon.com/ap/mfa")),
+            (soup(retry_page), _resp("https://www.amazon.com/ap/retry/mfa")),
             (soup(""), _resp(landing)),
         ]
     )
-    api.login._oauth_login = AsyncMock(return_value=(URL("x"), soup(OTP_PAGE)))
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/mfa"), soup(OTP_PAGE))
+    )
     two_step = TwoStepLogin(api)
     await two_step.async_submit_credentials()
 
@@ -163,6 +170,9 @@ async def test_two_step_wrong_code_then_retry() -> None:
     await two_step.async_submit_otp("123456")
     second = api._http_wrapper.session_request.call_args.kwargs["input_data"]
     assert second["appActionToken"] == "tok2"
+    assert api._http_wrapper.session_request.call_args.kwargs["url"] == URL(
+        "https://www.amazon.com/ap/retry/signin"
+    )
 
 
 async def test_otp_before_credentials_is_refused() -> None:
