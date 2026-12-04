@@ -4,17 +4,28 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from aioamazondevices.exceptions import CannotAuthenticate, CannotConnect
+from aioamazondevices.exceptions import (
+    CannotAuthenticate,
+    CannotConnect,
+    CannotRetrieveData,
+)
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.components.diagnostics import (
+from homeassistant.helpers.update_coordinator import UpdateFailed
+import pytest
+from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.components.diagnostics import (
     get_diagnostics_for_config_entry,
 )
-from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
+from pytest_homeassistant.typing import ClientSessionGenerator
 
-from custom_components.amazon_smart_devices.api import AlexaGraphQLError, DeviceKind
+from custom_components.amazon_smart_devices.api import (
+    AlexaGraphQLError,
+    AlexaGraphQLResponseError,
+    DeviceKind,
+)
 from custom_components.amazon_smart_devices.const import DOMAIN
 
 THERMO_ID = "amzn1.alexa.endpoint.11111111-2222-3333-4444-555555555555"
@@ -33,7 +44,10 @@ async def test_setup_registers_device(
     assert config_entry.state is ConfigEntryState.LOADED
 
     mock_echo_api.login.login_mode_stored_data.assert_awaited_once()
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, THERMO_ID)})
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        identifier=(DOMAIN, THERMO_ID),
+        config_entry_id=config_entry.entry_id,
+    )
     assert device is not None
     assert device.name == "Hallway Thermostat"
     assert device.manufacturer == "Amazon"
@@ -85,14 +99,27 @@ async def test_rich_query_fallback(
 ) -> None:
     """A schema-rejected rich query falls back to the minimal one."""
     mock_client.get.side_effect = [
-        AlexaGraphQLError([{"message": "Unknown type"}]),
+        AlexaGraphQLError([{"message": "Unknown type Setpoint"}]),
         states,
     ]
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     coordinator = config_entry.runtime_data
     assert coordinator.rich_state_supported is False
-    assert mock_client.get.await_args_list[-1].kwargs == {"rich": False}
+    assert [call.kwargs for call in mock_client.get.await_args_list] == [
+        {"rich": True},
+        {"rich": False},
+    ]
+
+    mock_client.get.reset_mock()
+    mock_client.get.side_effect = None
+    mock_client.get.return_value = states
+
+    assert await coordinator._async_update_data() == states
+    assert mock_client.get.await_args.kwargs == {"rich": False}
+    assert coordinator.rich_state_supported is False
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
 
 
 async def test_diagnostics_redacts(
@@ -120,3 +147,90 @@ async def test_diagnostics_redacts(
         "Hallway Thermostat",
         "Coffee Maker",
     ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        AlexaGraphQLError([{"message": "Internal server error"}]),
+        AlexaGraphQLResponseError(),
+        CannotConnect("Synthetic connection failure"),
+    ],
+)
+async def test_coordinator_rejects_non_schema_fallback(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    error: Exception,
+) -> None:
+    """Non-schema errors must never disable the rich query."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+
+    coordinator = config_entry.runtime_data
+    mock_client.get.reset_mock()
+    mock_client.get.side_effect = error
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    assert coordinator.rich_state_supported is True
+    assert mock_client.get.await_count == 1
+    assert mock_client.get.await_args.kwargs == {"rich": True}
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_error"),
+    [
+        (CannotConnect("Synthetic failure"), UpdateFailed),
+        (CannotRetrieveData("Synthetic failure"), UpdateFailed),
+        (AlexaGraphQLResponseError(), UpdateFailed),
+        (CannotAuthenticate("Synthetic auth failure"), ConfigEntryAuthFailed),
+        (
+            AlexaGraphQLError([{"message": "Unknown type Setpoint"}]),
+            UpdateFailed,
+        ),
+    ],
+)
+async def test_failed_fallback_preserves_rich_query(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states,
+    error: Exception,
+    expected_error: type[Exception],
+) -> None:
+    """A failed fallback must not persist a query downgrade."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+
+    coordinator = config_entry.runtime_data
+
+    mock_client.get.reset_mock()
+    mock_client.get.side_effect = [
+        AlexaGraphQLError([{"message": "Unknown type Setpoint"}]),
+        error,
+    ]
+
+    with pytest.raises(expected_error):
+        await coordinator._async_update_data()
+
+    assert coordinator.rich_state_supported is True
+    assert [call.kwargs for call in mock_client.get.await_args_list] == [
+        {"rich": True},
+        {"rich": False},
+    ]
+
+    mock_client.get.reset_mock()
+    mock_client.get.side_effect = None
+    mock_client.get.return_value = states
+
+    assert await coordinator._async_update_data() == states
+    assert mock_client.get.await_count == 1
+    assert mock_client.get.await_args.kwargs == {"rich": True}
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)

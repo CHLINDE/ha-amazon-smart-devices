@@ -27,11 +27,12 @@ from enum import StrEnum
 from http import HTTPMethod
 import json
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NEXUS_GRAPHQL
 from aioamazondevices.exceptions import CannotRetrieveData
-from yarl import URL
+from aioamazondevices.security import ALEXA_HOSTS, validate_https_url
 
 if TYPE_CHECKING:
     from aioamazondevices.api import AmazonEchoApi
@@ -198,24 +199,88 @@ mutation setEndpointFeatures(
   setEndpointFeatures(
     setEndpointFeaturesInput: { featureControlRequests: $featureControlRequests }
   ) {
-    featureControlResponses { endpointId featureOperationName }
+    featureControlResponses {
+      endpointId
+      featureName
+      instance
+      featureOperationName
+      code
+    }
     errors { endpointId code }
   }
 }
 """
 
 
-class AlexaGraphQLError(CannotRetrieveData):
-    """GraphQL answered 200 but reported errors."""
+_RICH_FRAGMENT_TYPES = frozenset(
+    {
+        "TemperatureSensor",
+        "Setpoint",
+        "ThermostatMode",
+        "ThermostatConfigurationAllowedTemperatureRange",
+        "Mode",
+        "HvacCoolerStage",
+        "HvacPrimaryHeaterStage",
+        "RangeValue",
+        "ToggleState",
+        "Power",
+        "Reachability",
+        "RangeConfiguration",
+    }
+)
 
-    def __init__(self, errors: list[dict[str, Any]]) -> None:
-        """Keep the raw errors for diagnostics."""
-        self.errors = errors
-        first = errors[0] if errors else {}
-        super().__init__(
-            f"GraphQL error: {first.get('message', 'unknown')} "
-            f"(path={first.get('path')})"
+_RICH_SCHEMA_MESSAGES = frozenset(
+    message
+    for name in _RICH_FRAGMENT_TYPES
+    for message in (
+        f"Unknown type {name}",
+        f"Unknown type '{name}'.",
+        f'Unknown type "{name}".',
+    )
+)
+
+
+def _is_rich_schema_error(error: Any) -> bool:
+    """Recognize a narrowly defined rich-query schema rejection."""
+    if not isinstance(error, dict) or error.get("path") is not None:
+        return False
+
+    message = error.get("message")
+
+    if not isinstance(message, str) or message not in _RICH_SCHEMA_MESSAGES:
+        return False
+
+    extensions = error.get("extensions")
+
+    return extensions is None or (
+        isinstance(extensions, dict)
+        and extensions.get("code") == "GRAPHQL_VALIDATION_FAILED"
+    )
+
+
+class AlexaGraphQLError(CannotRetrieveData):
+    """GraphQL reported an operation error."""
+
+    def __init__(self, errors: list[dict[str, Any]] | None = None) -> None:
+        """Expose a bounded and controlled error description."""
+        self.error_count = len(errors) if isinstance(errors, list) else 0
+        self.schema_incompatible = (
+            isinstance(errors, list)
+            and bool(errors)
+            and all(_is_rich_schema_error(error) for error in errors)
         )
+        self.errors = (
+            [{"message": "GraphQL operation failed"}] if self.error_count else []
+        )
+        super().__init__("GraphQL operation failed")
+
+
+class AlexaGraphQLResponseError(CannotRetrieveData):
+    """GraphQL returned an invalid or inconsistent response."""
+
+    def __init__(self) -> None:
+        """Expose a controlled structural error description."""
+        super().__init__("Invalid GraphQL response")
 
 
 # ---------------------------------------------------------------------------
@@ -223,18 +288,69 @@ class AlexaGraphQLError(CannotRetrieveData):
 # ---------------------------------------------------------------------------
 
 
+def _object(value: Any) -> dict[str, Any]:
+    """Return a JSON object or an empty object for invalid input."""
+    return value if isinstance(value, dict) else {}
+
+
+def _objects(value: Any) -> list[dict[str, Any]]:
+    """Return only object entries from a JSON array."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _text(value: Any) -> str | None:
+    """Return a nonempty string without coercing other data types."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _finite_number(value: Any) -> float | None:
+    """Return a finite JSON number without coercing other data types."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+
+    return number if math.isfinite(number) else None
+
+
+def _upper_text(value: Any) -> str | None:
+    """Return an uppercase string or None for invalid input."""
+    text = _text(value)
+    return text.upper() if text is not None else None
+
+
+def _property_healthy(prop: dict[str, Any]) -> bool:
+    """Accept only absent or explicitly null property errors."""
+    return prop.get("error") is None
+
+
 def endpoint_text(endpoint: dict[str, Any], key: str) -> str | None:
     """Return ``endpoint[key].value.text`` or None."""
-    return ((endpoint.get(key) or {}).get("value") or {}).get("text")
+    metadata = _object(_object(endpoint).get(key))
+    return _text(_object(metadata.get("value")).get("text"))
 
 
 def endpoint_categories(endpoint: dict[str, Any]) -> tuple[str | None, set[str]]:
     """Return (primary category, all categories) of an endpoint."""
-    cats = endpoint.get("displayCategories") or {}
-    primary = (cats.get("primary") or {}).get("value")
-    all_values = {c.get("value") for c in (cats.get("all") or []) if c.get("value")}
-    if primary:
+    cats = _object(_object(endpoint).get("displayCategories"))
+    primary = _text(_object(cats.get("primary")).get("value"))
+
+    all_values = {
+        value
+        for category in _objects(cats.get("all"))
+        if (value := _text(category.get("value"))) is not None
+    }
+
+    if primary is not None:
         all_values.add(primary)
+
     return primary, all_values
 
 
@@ -251,7 +367,7 @@ def is_thermostat(endpoint: dict[str, Any]) -> bool:
         return True
     return any(
         (f.get("name") or "") == THERMOSTAT_FEATURE
-        for f in endpoint.get("features") or []
+        for f in _objects(_object(endpoint).get("features"))
     )
 
 
@@ -263,7 +379,10 @@ def is_amazon_made(endpoint: dict[str, Any]) -> bool:
 
 def has_feature(endpoint: dict[str, Any], name: str) -> bool:
     """Return True if the endpoint exposes a feature with this name."""
-    return any((f.get("name") or "") == name for f in endpoint.get("features") or [])
+    return any(
+        _text(feature.get("name")) == name
+        for feature in _objects(_object(endpoint).get("features"))
+    )
 
 
 def is_amazon_smart_plug(endpoint: dict[str, Any]) -> bool:
@@ -292,42 +411,67 @@ def device_kind(endpoint: dict[str, Any]) -> DeviceKind | None:
 def _properties(state: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
     """Yield (feature name, property) pairs from a state endpoint."""
     out: list[tuple[str, dict[str, Any]]] = []
-    for feature in (state or {}).get("features") or []:
-        for prop in feature.get("properties") or []:
-            out.append((feature.get("name") or "", prop))
+
+    for feature in _objects(_object(state).get("features")):
+        name = _text(feature.get("name"))
+        if name is None:
+            continue
+
+        for prop in _objects(feature.get("properties")):
+            out.append((name, prop))
+
     return out
 
 
-def power_state(state: dict[str, Any] | None) -> bool | None:
-    """Return True/False for ON/OFF, None if unknown or errored."""
-    for feature, prop in _properties(state):
-        if feature == POWER_FEATURE and "powerStateValue" in prop:
-            if prop.get("error"):
-                return None
-            value = (prop.get("powerStateValue") or "").upper()
-            return {"ON": True, "OFF": False}.get(value)
+def _unique_healthy(properties: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Use a property only if exactly one healthy candidate exists."""
+    if len(properties) == 1 and _property_healthy(properties[0]):
+        return properties[0]
     return None
+
+
+def power_state(state: dict[str, Any] | None) -> bool | None:
+    """Return True/False for an unambiguous healthy power property."""
+    prop = _unique_healthy(
+        [
+            prop
+            for feature, prop in _properties(state)
+            if feature == POWER_FEATURE and "powerStateValue" in prop
+        ]
+    )
+    return {"ON": True, "OFF": False}.get(
+        _upper_text(_object(prop).get("powerStateValue")) or ""
+    )
 
 
 def _thermostat_property(
     state: dict[str, Any] | None, feature_name: str, prop_name: str
 ) -> dict[str, Any] | None:
-    """Return a healthy property of a feature, None if absent or errored."""
-    for feature, prop in _properties(state):
-        if (
-            feature == feature_name
-            and prop.get("name") == prop_name
-            and not prop.get("error")
-        ):
-            return prop
-    return None
+    """Return an unambiguous healthy property of a feature."""
+    return _unique_healthy(
+        [
+            prop
+            for feature, prop in _properties(state)
+            if feature == feature_name and prop.get("name") == prop_name
+        ]
+    )
 
 
 def _temperature(prop: dict[str, Any] | None) -> tuple[float, str] | None:
-    value = (prop or {}).get("value") or {}
-    if value.get("value") is None:
+    """Return a finite temperature with a supported scale."""
+    prop = _object(prop)
+
+    if not _property_healthy(prop):
         return None
-    return float(value["value"]), str(value.get("scale") or "").upper()
+
+    value = _object(prop.get("value"))
+    number = _finite_number(value.get("value"))
+    scale = _upper_text(value.get("scale"))
+
+    if number is None or scale not in ("CELSIUS", "FAHRENHEIT"):
+        return None
+
+    return number, scale
 
 
 def current_temperature(state: dict[str, Any] | None) -> tuple[float, str] | None:
@@ -350,57 +494,125 @@ def auto_setpoints(
     high = _temperature(
         _thermostat_property(state, THERMOSTAT_FEATURE, "upperSetpoint")
     )
-    return (low, high) if low and high else None
+    if low is None or high is None:
+        return None
+
+    if low[1] != high[1] or low[0] > high[0]:
+        return None
+
+    return low, high
 
 
 def thermostat_mode(state: dict[str, Any] | None) -> str | None:
     """Return the Alexa thermostat mode (HEAT, COOL, OFF ...), None if unknown."""
     prop = _thermostat_property(state, THERMOSTAT_FEATURE, "thermostatMode")
-    mode = (prop or {}).get("thermostatModeValue")
-    return str(mode).upper() if mode else None
+    mode = _upper_text(_object(prop).get("thermostatModeValue"))
+    return mode if mode in ("HEAT", "COOL", "OFF", "AUTO") else None
 
 
 def hvac_stage(state: dict[str, Any] | None, key: str) -> str | None:
-    """Return a stage value (``coolerStage`` / ``primaryHeaterStage``), if any."""
-    for feature, prop in _properties(state):
-        if feature == "hvac" and f"{key}Value" in prop and not prop.get("error"):
-            value = (prop.get(f"{key}Value") or {}).get("value")
-            return str(value).upper() if value else None
-    return None
+    """Return an unambiguous healthy HVAC stage, if available."""
+    field = f"{key}Value"
+    prop = _unique_healthy(
+        [
+            prop
+            for feature, prop in _properties(state)
+            if feature == "hvac" and field in prop
+        ]
+    )
+    return _upper_text(_object(_object(prop).get(field)).get("value"))
 
 
 def allowed_range(
     state: dict[str, Any] | None, kind: str
 ) -> tuple[float, float] | None:
-    """Return (min, max) allowed for ``heating`` or ``cooling``, if reported."""
-    for _, prop in _properties(state):
-        rng = (prop.get("thermostatAllowedTemperatureRangeValue") or {}).get(kind)
-        if rng and rng.get("minimum") and rng.get("maximum"):
-            return float(rng["minimum"]["value"]), float(rng["maximum"]["value"])
-    return None
+    """Return finite and consistently ordered temperature limits."""
+    if kind not in ("heating", "cooling"):
+        return None
+
+    prop = _unique_healthy(
+        [
+            prop
+            for feature, prop in _properties(state)
+            if feature == THERMOSTAT_FEATURE
+            and "thermostatAllowedTemperatureRangeValue" in prop
+        ]
+    )
+    if prop is None:
+        return None
+
+    ranges = _object(prop.get("thermostatAllowedTemperatureRangeValue"))
+    rng = _object(ranges.get(kind))
+    minimum = _object(rng.get("minimum"))
+    maximum = _object(rng.get("maximum"))
+
+    low = _finite_number(minimum.get("value"))
+    high = _finite_number(maximum.get("value"))
+
+    if low is None or high is None or low > high:
+        return None
+
+    low_scale = _upper_text(minimum.get("scale"))
+    high_scale = _upper_text(maximum.get("scale"))
+
+    if ("scale" in minimum or "scale" in maximum) and (
+        low_scale not in ("CELSIUS", "FAHRENHEIT") or low_scale != high_scale
+    ):
+        return None
+
+    return low, high
+
+
+def _with_property(
+    state: dict[str, Any],
+    feature_name: str,
+    prop_name: str,
+    fields: dict[str, Any],
+    *,
+    instance: str | None = None,
+    value_key: str | None = None,
+) -> dict[str, Any]:
+    """Copy state and replace only the confirmed property, repairing its container."""
+    new = copy.deepcopy(_object(state))
+    features = _objects(new.get("features"))
+    new["features"] = features
+    matching = [
+        feature
+        for feature in features
+        if feature.get("name") == feature_name
+        and (instance is None or feature.get("instance") == instance)
+    ]
+    if not matching:
+        feature: dict[str, Any] = {"name": feature_name, "properties": []}
+        if instance is not None:
+            feature["instance"] = instance
+        features.append(feature)
+        matching.append(feature)
+
+    def matches_property(prop: dict[str, Any]) -> bool:
+        return prop.get("name") == prop_name or (
+            value_key is not None and value_key in prop
+        )
+
+    previous = []
+    for feature in matching:
+        properties = _objects(feature.get("properties"))
+        previous.extend(prop for prop in properties if matches_property(prop))
+        feature["properties"] = [
+            prop for prop in properties if not matches_property(prop)
+        ]
+
+    prop = previous[0] if len(previous) == 1 else {}
+    prop.update(fields, name=prop_name, error=None)
+    matching[0]["properties"].append(prop)
+    return new
 
 
 def _set_thermostat_property(
     state: dict[str, Any], prop_name: str, **fields: Any
 ) -> dict[str, Any]:
-    """Return a copy of ``state`` with fields set on one thermostat property."""
-    new = copy.deepcopy(state)
-    for feature in new.get("features") or []:
-        if feature.get("name") != THERMOSTAT_FEATURE:
-            continue
-        for prop in feature.get("properties") or []:
-            if prop.get("name") == prop_name:
-                prop.update(fields, error=None)
-                return new
-        feature.setdefault("properties", []).append({"name": prop_name, **fields})
-        return new
-    new.setdefault("features", []).append(
-        {
-            "name": THERMOSTAT_FEATURE,
-            "properties": [{"name": prop_name, **fields}],
-        }
-    )
-    return new
+    """Return a copy with one confirmed thermostat property."""
+    return _with_property(state, THERMOSTAT_FEATURE, prop_name, fields)
 
 
 def with_thermostat_mode(state: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -430,72 +642,53 @@ def with_auto_setpoints(
 
 
 def fan_mode(state: dict[str, Any] | None) -> str | None:
-    """Return the Alexa fan mode id ("1" on, "2" auto, "3" circulate), if known."""
-    for feature in (state or {}).get("features") or []:
-        if (
-            feature.get("name") != MODE_FEATURE
-            or feature.get("instance") != FAN_INSTANCE
-        ):
-            continue
-        for prop in feature.get("properties") or []:
-            value = (prop.get("modeValue") or {}).get("value")
-            if value and not prop.get("error"):
-                return str(value)
-    return None
+    """Return an unambiguous supported Alexa fan identifier."""
+    prop = _unique_healthy(
+        [
+            prop
+            for feature in _objects(_object(state).get("features"))
+            if feature.get("name") == MODE_FEATURE
+            and feature.get("instance") == FAN_INSTANCE
+            for prop in _objects(feature.get("properties"))
+            if "modeValue" in prop
+        ]
+    )
+    value = _text(_object(_object(prop).get("modeValue")).get("value"))
+    return value if value in ("1", "2", "3") else None
 
 
 def with_fan_mode(state: dict[str, Any], mode: str) -> dict[str, Any]:
-    """Return a copy of ``state`` with the fan mode set (optimistic)."""
-    new = copy.deepcopy(state)
-    features = new.setdefault("features", [])
-    for feature in features:
-        if (
-            feature.get("name") == MODE_FEATURE
-            and feature.get("instance") == FAN_INSTANCE
-        ):
-            feature["properties"] = [
-                {"name": "mode", "__typename": "Mode", "modeValue": {"value": mode}}
-            ]
-            return new
-    features.append(
-        {
-            "name": MODE_FEATURE,
-            "instance": FAN_INSTANCE,
-            "properties": [
-                {"name": "mode", "__typename": "Mode", "modeValue": {"value": mode}}
-            ],
-        }
+    """Return a copy with the confirmed fan mode; retain unrelated properties."""
+    return _with_property(
+        state,
+        MODE_FEATURE,
+        "mode",
+        {"__typename": "Mode", "modeValue": {"value": mode}},
+        instance=FAN_INSTANCE,
+        value_key="modeValue",
     )
-    return new
 
 
 def is_reachable(state: dict[str, Any] | None) -> bool | None:
-    """Return the Alexa reachability of an endpoint, None if not reported."""
-    for _, prop in _properties(state):
-        if "reachabilityStatusValue" in prop:
-            return (prop.get("reachabilityStatusValue") or "").upper() == "OK"
-    return None
+    """Distinguish absent reachability from an invalid or negative status."""
+    properties = [
+        prop for _, prop in _properties(state) if "reachabilityStatusValue" in prop
+    ]
+    if not properties:
+        return None
+    prop = _unique_healthy(properties)
+    return _upper_text(_object(prop).get("reachabilityStatusValue")) == "OK"
 
 
 def with_power_state(state: dict[str, Any], on: bool) -> dict[str, Any]:
-    """Return a copy of ``state`` with its power property set (optimistic)."""
-    new = copy.deepcopy(state)
-    value = "ON" if on else "OFF"
-    for feature in new.get("features") or []:
-        if feature.get("name") != POWER_FEATURE:
-            continue
-        for prop in feature.get("properties") or []:
-            if "powerStateValue" in prop:
-                prop["powerStateValue"] = value
-                prop["error"] = None
-                return new
-    new.setdefault("features", []).append(
-        {
-            "name": POWER_FEATURE,
-            "properties": [{"name": "powerState", "powerStateValue": value}],
-        }
+    """Return a copy with the confirmed power property."""
+    return _with_property(
+        state,
+        POWER_FEATURE,
+        "powerState",
+        {"powerStateValue": "ON" if on else "OFF"},
+        value_key="powerStateValue",
     )
-    return new
 
 
 def summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, int]:
@@ -508,58 +701,150 @@ def summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(summary.items()))
 
 
+def _reject_json_constant(value: str) -> None:
+    """Reject nonstandard JSON numeric constants."""
+    raise ValueError("Invalid JSON numeric constant")
+
+
 def parse_phoenix(raw: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten the /api/phoenix ``networkDetail`` JSON-in-JSON to appliances."""
-    detail: Any = raw.get("networkDetail")
+    """Extract valid appliance objects from the Phoenix response."""
+    detail = _object(raw).get("networkDetail")
+
     if isinstance(detail, str):
         try:
-            detail = json.loads(detail)
-        except json.JSONDecodeError:
+            detail = json.loads(
+                detail,
+                parse_constant=_reject_json_constant,
+            )
+        except (ValueError, RecursionError):
             return []
+
     appliances: list[dict[str, Any]] = []
-    for location in ((detail or {}).get("locationDetails") or {}).values():
-        bridges = (location.get("amazonBridgeDetails") or {}).get(
-            "amazonBridgeDetails"
-        ) or {}
+
+    locations = _object(_object(detail).get("locationDetails"))
+
+    for location in locations.values():
+        bridge_container = _object(_object(location).get("amazonBridgeDetails"))
+        bridges = _object(bridge_container.get("amazonBridgeDetails"))
+
         for bridge in bridges.values():
-            details = (bridge.get("applianceDetails") or {}).get(
-                "applianceDetails"
-            ) or {}
-            appliances.extend(details.values())
+            appliance_container = _object(_object(bridge).get("applianceDetails"))
+            details = _object(appliance_container.get("applianceDetails"))
+
+            appliances.extend(
+                appliance
+                for appliance in details.values()
+                if isinstance(appliance, dict)
+            )
+
     return appliances
 
 
+def _phoenix_appliance_types(appliance: dict[str, Any]) -> set[str]:
+    """Return only valid appliance category strings."""
+    values = _object(appliance).get("applianceTypes")
+
+    if not isinstance(values, list):
+        return set()
+
+    return {value for item in values if (value := _text(item)) is not None}
+
+
 def phoenix_is_thermostat(appliance: dict[str, Any]) -> bool:
-    """Return True if a phoenix appliance is a thermostat."""
-    if THERMOSTAT_CATEGORY in (appliance.get("applianceTypes") or []):
+    """Return True if a Phoenix appliance is a thermostat."""
+    if THERMOSTAT_CATEGORY in _phoenix_appliance_types(appliance):
         return True
+
     return any(
-        "ThermostatController" in (cap.get("interfaceName") or "")
-        for cap in appliance.get("capabilities") or []
+        "ThermostatController" in interface
+        for capability in _objects(_object(appliance).get("capabilities"))
+        if (interface := _text(capability.get("interfaceName"))) is not None
     )
 
 
 def phoenix_is_supported(appliance: dict[str, Any]) -> bool:
-    """Return True if a phoenix appliance is a supported device type."""
+    """Return True if a Phoenix appliance is a supported device type."""
     if phoenix_is_thermostat(appliance):
         return True
+
+    manufacturer = _text(_object(appliance).get("manufacturerName"))
+
     return (
-        SMART_PLUG_CATEGORY in (appliance.get("applianceTypes") or [])
-        and AMAZON_MANUFACTURER in (appliance.get("manufacturerName") or "").lower()
+        SMART_PLUG_CATEGORY in _phoenix_appliance_types(appliance)
+        and manufacturer is not None
+        and AMAZON_MANUFACTURER in manufacturer.lower()
     )
 
 
-def _graphql_errors(response: dict[str, Any] | list[Any]) -> list[dict[str, Any]]:
+def _graphql_response(
+    response: dict[str, Any] | list[Any],
+) -> dict[str, Any]:
+    """Normalize exactly one GraphQL response."""
+    if isinstance(response, dict) and "generatedArrayWrapper" in response:
+        if len(response) != 1:
+            raise AlexaGraphQLResponseError()
+        response = response["generatedArrayWrapper"]
+        if not isinstance(response, list):
+            raise AlexaGraphQLResponseError()
+
     if isinstance(response, list):
-        response = response[0] if response else {}
-    return list(response.get("errors") or [])
+        if len(response) != 1:
+            raise AlexaGraphQLResponseError()
+        response = response[0]
+
+    if not isinstance(response, dict):
+        raise AlexaGraphQLResponseError()
+
+    return response
+
+
+def _graphql_errors(response: dict[str, Any] | list[Any]) -> list[dict[str, Any]]:
+    response = _graphql_response(response)
+    errors = response.get("errors", [])
+
+    if not isinstance(errors, list) or not all(
+        isinstance(error, dict) for error in errors
+    ):
+        raise AlexaGraphQLResponseError()
+
+    return errors
 
 
 def _graphql_endpoints(response: dict[str, Any] | list[Any]) -> list[dict[str, Any]]:
-    if isinstance(response, list):
-        response = response[0] if response else {}
-    data = response.get("data") or {}
-    return list(((data.get("listEndpoints") or {}).get("endpoints")) or [])
+    response = _graphql_response(response)
+    data = response.get("data")
+
+    if not isinstance(data, dict):
+        raise AlexaGraphQLResponseError()
+
+    result = data.get("listEndpoints")
+
+    if not isinstance(result, dict):
+        raise AlexaGraphQLResponseError()
+
+    endpoints = result.get("endpoints")
+
+    if not isinstance(endpoints, list):
+        raise AlexaGraphQLResponseError()
+
+    seen: set[str] = set()
+
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            raise AlexaGraphQLResponseError()
+
+        endpoint_id = endpoint.get("endpointId")
+
+        if (
+            not isinstance(endpoint_id, str)
+            or not endpoint_id.strip()
+            or endpoint_id in seen
+        ):
+            raise AlexaGraphQLResponseError()
+
+        seen.add(endpoint_id)
+
+    return endpoints
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +865,13 @@ class AlexaSmartHomeClient:
         return self._api
 
     async def _request(
-        self, method: str, path: str, payload: Any | None = None
+        self,
+        method: str,
+        path: str,
+        payload: Any | None = None,
+        *,
+        fail_fast: bool = False,
+        follow_redirects: bool = True,
     ) -> dict[str, Any]:
         """Authenticated request to the Alexa website API, returns JSON.
 
@@ -588,31 +879,57 @@ class AlexaSmartHomeClient:
         """
         wrapper = self._api._http_wrapper  # noqa: SLF001
         state = self._api._session_state_data  # noqa: SLF001
+
+        origin = validate_https_url(
+            state.alexa_website_url,
+            allowed_hosts=ALEXA_HOSTS,
+            origin_only=True,
+        )
+
         _, resp = await wrapper.session_request(
             method=method,
-            url=URL.joinpath(state.alexa_website_url, path),
+            url=origin.joinpath(path),
             input_data=payload,
             json_data=payload is not None,
             extended_headers={"User-Agent": REQUEST_AGENT["Amazon"]},
+            fail_fast=fail_fast,
+            follow_redirects=follow_redirects,
         )
-        # description="" keeps the library from debug-logging full payloads
-        return await wrapper.response_to_json(resp, "")
+
+        try:
+            return await wrapper.response_to_json(resp, "")
+        except ValueError:
+            error = CannotRetrieveData("Invalid Amazon JSON response")
+
+        raise error
 
     async def _graphql(
-        self, query: str, variables: dict[str, Any] | None = None
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        fail_fast: bool = False,
+        follow_redirects: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"query": query}
         if variables:
             payload["variables"] = variables
-        return await self._request(HTTPMethod.POST, URI_NEXUS_GRAPHQL, payload)
+        return await self._request(
+            HTTPMethod.POST,
+            URI_NEXUS_GRAPHQL,
+            payload,
+            fail_fast=fail_fast,
+            follow_redirects=follow_redirects,
+        )
 
     async def async_list_endpoints(self) -> list[dict[str, Any]]:
         """Return every Alexa endpoint on the account (raw GraphQL)."""
         response = await self._graphql(QUERY_LIST_ENDPOINTS)
-        endpoints = _graphql_endpoints(response)
-        if not endpoints and (errors := _graphql_errors(response)):
+
+        if errors := _graphql_errors(response):
             raise AlexaGraphQLError(errors)
-        return endpoints
+
+        return _graphql_endpoints(response)
 
     async def async_get_states(
         self, endpoint_ids: list[str], *, rich: bool = True
@@ -629,13 +946,26 @@ class AlexaSmartHomeClient:
             QUERY_STATE_RICH if rich else QUERY_STATE_MINIMAL,
             {"endpointIds": endpoint_ids},
         )
-        endpoints = _graphql_endpoints(response)
+        response = _graphql_response(response)
         errors = _graphql_errors(response)
+
+        if errors and response.get("data") is None:
+            raise AlexaGraphQLError(errors)
+
+        endpoints = _graphql_endpoints(response)
+
         if not endpoints and errors:
             raise AlexaGraphQLError(errors)
+
+        requested = set(endpoint_ids)
+
+        if any(endpoint["endpointId"] not in requested for endpoint in endpoints):
+            raise AlexaGraphQLResponseError()
+
         if errors:
-            _LOGGER.debug("Partial GraphQL errors in state query: %s", errors)
-        return {e["endpointId"]: e for e in endpoints if e.get("endpointId")}
+            _LOGGER.debug("Partial GraphQL errors in state query")
+
+        return {endpoint["endpointId"]: endpoint for endpoint in endpoints}
 
     async def async_get_phoenix(self) -> dict[str, Any]:
         """Return the legacy /api/phoenix appliance tree (diagnostics only).
@@ -664,16 +994,53 @@ class AlexaSmartHomeClient:
         if payload:
             request["payload"] = payload
         response = await self._graphql(
-            MUTATION_SET_FEATURES, {"featureControlRequests": [request]}
+            MUTATION_SET_FEATURES,
+            {"featureControlRequests": [request]},
+            fail_fast=True,
+            follow_redirects=False,
         )
+        response = _graphql_response(response)
+
         if errors := _graphql_errors(response):
             raise AlexaGraphQLError(errors)
-        result = (response.get("data") or {}).get("setEndpointFeatures") or {}
-        if result.get("errors"):
-            raise AlexaGraphQLError(
-                [
-                    {"message": e.get("code"), "path": e.get("endpointId")}
-                    for e in result["errors"]
-                ]
-            )
+
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise AlexaGraphQLResponseError()
+
+        result = data.get("setEndpointFeatures")
+        if not isinstance(result, dict):
+            raise AlexaGraphQLResponseError()
+
+        failures = result.get("errors")
+        if not isinstance(failures, list) or not all(
+            isinstance(failure, dict) for failure in failures
+        ):
+            raise AlexaGraphQLResponseError()
+
+        if failures:
+            raise AlexaGraphQLError(failures)
+
+        responses = result.get("featureControlResponses")
+        if not isinstance(responses, list) or len(responses) != 1:
+            raise AlexaGraphQLResponseError()
+
+        details = responses[0]
+        if not isinstance(details, dict):
+            raise AlexaGraphQLResponseError()
+
+        expected = {
+            "endpointId": endpoint_id,
+            "featureName": feature_name,
+            "instance": instance,
+            "featureOperationName": operation_name,
+            "code": "SUCCESS",
+        }
+
+        if any(
+            key not in details or details[key] != value
+            for key, value in expected.items()
+        ):
+            raise AlexaGraphQLResponseError()
+
         return result

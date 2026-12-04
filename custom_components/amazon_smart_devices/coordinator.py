@@ -158,27 +158,23 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             await self._async_discover()
 
         ids = list(self.devices)
+
         try:
-            return await self.client.async_get_states(
-                ids, rich=self.rich_state_supported
-            )
-        except AlexaGraphQLError as err:
-            if not self.rich_state_supported:
-                raise UpdateFailed(
-                    translation_domain=DOMAIN,
-                    translation_key="cannot_retrieve_data",
-                    translation_placeholders={"error": repr(err)},
-                ) from err
-            # A fragment type the account's schema does not know makes the
-            # whole query fail. Fall back so diagnostics still show what the
-            # endpoint exposes (values will be missing until fixed).
-            LOGGER.warning(
-                "Rich state query rejected (%s); falling back to "
-                "the minimal query. Please attach diagnostics to an issue",
-                err.errors,
-            )
+            try:
+                return await self.client.async_get_states(
+                    ids, rich=self.rich_state_supported
+                )
+            except AlexaGraphQLError as err:
+                if not self.rich_state_supported or not err.schema_incompatible:
+                    raise
+
+            LOGGER.warning("Rich state schema incompatible; trying the minimal query")
+
+            data = await self.client.async_get_states(ids, rich=False)
+
             self.rich_state_supported = False
-            return await self._async_update_data()
+            return data
+
         except CannotAuthenticate as err:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"

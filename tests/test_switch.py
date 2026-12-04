@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.amazon_smart_devices.api import POWER_FEATURE
 
@@ -138,3 +138,24 @@ async def test_plug_added_later_gets_a_switch(
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY_ID).state == STATE_ON
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [("UNKNOWN", None), (None, None), ("OK", {"type": "SYNTHETIC"})],
+)
+async def test_invalid_reported_reachability_is_unavailable(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states: dict[str, dict[str, Any]],
+    status: Any,
+    error: Any,
+) -> None:
+    """Invalid explicitly reported reachability cannot imply availability."""
+    prop = states[PLUG_ID]["features"][1]["properties"][0]
+    prop.update(reachabilityStatusValue=status, error=error)
+    await _setup(hass, config_entry)
+    assert hass.states.get(ENTITY_ID).state == STATE_UNAVAILABLE
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
