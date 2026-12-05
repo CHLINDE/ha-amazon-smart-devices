@@ -178,15 +178,28 @@ async def test_one_shot_fallback_bad_password_returns_to_first_screen(
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
+@pytest.mark.parametrize("unknown_category", [False, True])
 async def test_no_supported_device(
     hass: HomeAssistant,
     mock_echo_api: MagicMock,
     mock_client: MagicMock,
     mock_login: MagicMock,
     endpoints: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+    unknown_category: bool,
 ) -> None:
-    """An account with only a light and a third-party plug aborts."""
-    mock_client.list.return_value = endpoints[1:3]
+    """Unsupported endpoints abort without exposing arbitrary category strings."""
+    marker = "synthetic private category\nsynthetic log line"
+    discovered = endpoints[1:3]
+    if unknown_category:
+        discovered = [
+            *discovered,
+            {
+                "endpointId": "synthetic-extra-endpoint",
+                "displayCategories": {"primary": {"value": marker}},
+            },
+        ]
+    mock_client.list.return_value = discovered
     result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], CREDENTIALS
@@ -194,7 +207,15 @@ async def test_no_supported_device(
     result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "no_supported_devices"
-    assert result["description_placeholders"] == {"summary": "LIGHT (1), SMARTPLUG (1)"}
+    summary = (
+        "LIGHT (1), OTHER (1), SMARTPLUG (1)"
+        if unknown_category
+        else "LIGHT (1), SMARTPLUG (1)"
+    )
+    assert result["description_placeholders"] == {"summary": summary}
+    assert marker not in str(result["description_placeholders"])
+    assert marker not in caplog.text
+    assert "synthetic private category" not in caplog.text
 
 
 async def test_already_configured(

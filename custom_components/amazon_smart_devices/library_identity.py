@@ -12,7 +12,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 LIBRARY_VERSION = "18.0.4"
-LIBRARY_COMMIT = "68794c85b10f9c3ffa004351c5ffc6a4fb6bff54"
+LIBRARY_COMMIT = "21e4648b77d7ec640e465e824ef6bf629eeb7740"
 SOURCE_HASHES = {
     "__init__.py": "831f2b8a13eb5e9a735f0c011618ea579fbc0248dc8519f646cc3bd30f4b5a8e",
     "api.py": "fd005bc9777780f1c6f3f689fa39adba63bcc6653177b46bd95b1f2c95d65b5e",
@@ -31,7 +31,7 @@ SOURCE_HASHES = {
     "implementation/communication.py": "2af58e6c17045d0d6c37e3334dd4c22d735f053387fcaf73c23939fec6cac806",
     "implementation/device.py": "d03c356f018d3814f3fec3e14d1ee9d5905b4cb9d1ce0f8d68549ced440cb610",
     "implementation/dnd.py": "8bc8fcfca03bd7c612b2ef1e5051c472c0984c1d19d8f743ed20c33f45a4b76e",
-    "implementation/feature.py": "f64fe0bb7f50036744ccb75a7c9a663b823e1f5c7b80a00b6262f76b8c804178",
+    "implementation/feature.py": "eeaae5e19b2761be74a16824fb24aa719506f82562893213547cb9ef472a61c6",
     "implementation/feature_property_definitions.py": "ad4a197841b0e3e16b0bfeafe9b65d528f53e633afa63011d842303b94af318c",
     "implementation/history.py": "c493b9c344df27cac657e05e7a43b23923a7bff68e7fbcf1667bfb58d63964a5",
     "implementation/http2.py": "e0a984fb8886d262160ee37cb0097c38f22d8449507763f9de2c74eac95c6ec6",

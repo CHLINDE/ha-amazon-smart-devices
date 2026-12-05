@@ -7,11 +7,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from .api import DeviceKind, is_reachable
+from .api import DeviceKind, is_reachable, summary_category
 from .coordinator import SmartDevicesConfigEntry
-
-# Unknown server-provided category names can themselves contain personal data.
-_CATEGORIES = frozenset({"LIGHT", "SMARTPLUG", "THERMOSTAT", "UNKNOWN"})
 
 
 def _lib_version() -> str:
@@ -26,7 +23,7 @@ def _safe_summary(summary: dict[str, int]) -> dict[str, int]:
     for key, count in summary.items():
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             continue
-        category = key if key in _CATEGORIES else "OTHER"
+        category = summary_category(key)
         result[category] = result.get(category, 0) + count
     return result
 

@@ -144,6 +144,37 @@ def test_categories_and_summary(endpoints: list[dict[str, Any]]) -> None:
     }
 
 
+def test_summary_uses_fixed_category_labels() -> None:
+    """Never include server-provided category strings in a public summary."""
+    marker = "synthetic private marker\nsynthetic log line"
+    categories = [
+        "LIGHT",
+        "SMARTPLUG",
+        "THERMOSTAT",
+        "UNKNOWN",
+        None,
+        "",
+        "OTHER",
+        marker,
+        "another private category",
+    ]
+    endpoints = [
+        {"displayCategories": {"primary": {"value": category}}}
+        for category in categories
+    ]
+    summary = summarize_endpoints(endpoints)
+    assert summary == {
+        "LIGHT": 1,
+        "OTHER": 3,
+        "SMARTPLUG": 1,
+        "THERMOSTAT": 1,
+        "UNKNOWN": 3,
+    }
+    assert sum(summary.values()) == len(endpoints)
+    assert marker not in str(summary)
+    assert endpoint_categories(endpoints[-2])[0] == marker
+
+
 def test_parse_phoenix() -> None:
     """Phoenix JSON-in-JSON is flattened."""
     appliances = parse_phoenix(load_fixture("phoenix.json"))

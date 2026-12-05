@@ -66,7 +66,7 @@ Do not replace Home Assistant's shared library in a production installation.
 
 ```
 # Separate development environment only. The adjacent library checkout must
-# be at commit 68794c85b10f9c3ffa004351c5ffc6a4fb6bff54.
+# be at commit 21e4648b77d7ec640e465e824ef6bf629eeb7740.
 uv venv --python 3.14.10
 uv pip install --python .venv/bin/python -r requirements_test.txt ../aioamazondevices
 uv pip check --python .venv/bin/python

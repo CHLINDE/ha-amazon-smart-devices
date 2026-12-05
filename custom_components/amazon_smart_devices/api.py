@@ -691,12 +691,22 @@ def with_power_state(state: dict[str, Any], on: bool) -> dict[str, Any]:
     )
 
 
+_SUMMARY_CATEGORIES = frozenset({"LIGHT", "SMARTPLUG", "THERMOSTAT", "UNKNOWN"})
+
+
+def summary_category(category: str | None) -> str:
+    """Return a fixed label suitable for logs, dialogs and diagnostics."""
+    if category is None:
+        return "UNKNOWN"
+    return category if category in _SUMMARY_CATEGORIES else "OTHER"
+
+
 def summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, int]:
-    """Count endpoints per primary category (for errors and diagnostics)."""
+    """Count endpoints using only fixed, privacy-safe category labels."""
     summary: dict[str, int] = {}
     for endpoint in endpoints:
         primary, _ = endpoint_categories(endpoint)
-        key = primary or "UNKNOWN"
+        key = summary_category(primary)
         summary[key] = summary.get(key, 0) + 1
     return dict(sorted(summary.items()))
 
