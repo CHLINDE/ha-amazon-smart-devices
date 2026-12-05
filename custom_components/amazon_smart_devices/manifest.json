@@ -8,6 +8,6 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/little-titan/ha-amazon-smart-devices/issues",
   "loggers": ["aioamazondevices"],
-  "requirements": ["aioamazondevices>=16.0.0,<17"],
+  "requirements": ["aioamazondevices==18.0.4"],
   "version": "0.0.0"
 }

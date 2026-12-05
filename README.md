@@ -30,6 +30,11 @@ entities.
 
 ## Install
 
+**Development security branch: not ready for HACS or production installation.**
+The reviewed library has the same version as the public 18.0.4 distribution.
+The integration refuses to authenticate unless the reviewed source matches.
+Do not replace Home Assistant's shared library in a production installation.
+
 1. Copy `custom_components/amazon_smart_devices` into your HA
    `config/custom_components/` folder (or add this repository to HACS as a
    custom repository).
@@ -60,14 +65,30 @@ entities.
 ## Development
 
 ```
-uv venv --python 3.13 && uv pip install -r requirements_test.txt
-.venv/bin/pytest
+# Separate development environment only. The adjacent library checkout must
+# be at commit 68794c85b10f9c3ffa004351c5ffc6a4fb6bff54.
+uv venv --python 3.14.10
+uv pip install --python .venv/bin/python -r requirements_test.txt ../aioamazondevices
+uv pip check --python .venv/bin/python
+.venv/bin/python -m pytest --disable-socket --allow-unix-socket
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
-Diagnostics can be downloaded from the integration's page in HA; they show the
-raw state Alexa returns for each device, which helps when a device does not
-behave. The `logs/` folder is git-ignored for those downloads.
+Diagnostics use a limited schema rather than exporting raw Alexa responses.
+Review any diagnostic data before sharing. Password references are cleared after
+credential submission where supported; Python does not guarantee memory erasure.
+Tokens, cookies and device keys remain sensitive in HA config entries/backups.
+
+The local discovery CLI (`.venv/bin/python scripts/discover.py`) prompts for
+credentials without echo and reports aggregate counts only. No raw export or
+persistent token cache is created. Existing `out/login-data.json` files from
+older versions remain sensitive; remove them locally if no longer needed.
+
+CI requires the repository variable `HARDENED_LIBRARY_REPOSITORY` to name an
+accessible repository containing the reviewed commit. It never substitutes the
+public same-version library. Hosted CI cannot pass until that commit is available.
+Automatic release is disabled unless `HARDENED_RELEASE_READY` is explicitly set
+to `true` after a distributable dependency and live compatibility are verified.
 
 ## Disclaimer
 

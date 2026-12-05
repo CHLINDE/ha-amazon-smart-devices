@@ -26,6 +26,7 @@ concurrency:
 jobs:
   release:
     if: >-
+      vars.HARDENED_RELEASE_READY == 'true' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest

@@ -41,6 +41,7 @@ import voluptuous as vol
 from .api import AlexaSmartHomeClient, device_kind, summarize_endpoints
 from .auth_data import snapshot_login_data
 from .const import CONF_LOGIN_DATA, DOMAIN, LOGGER
+from .library_identity import require_reviewed_library
 from .login import (
     CaptchaRequired,
     InvalidCredentials,
@@ -145,6 +146,7 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         ties the code page to the cookies set by the password post.
         """
         await self._async_discard_login()
+        await self.hass.async_add_executor_job(require_reviewed_library)
         self._username = username
         self._session = aiohttp_client.async_create_clientsession(
             self.hass, auto_cleanup=False

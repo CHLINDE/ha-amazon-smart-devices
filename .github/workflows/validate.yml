@@ -6,11 +6,16 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
+permissions:
+  contents: read
+
 jobs:
   hassfest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: home-assistant/actions/hassfest@master
 
   hacs:
@@ -24,9 +29,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
-      - run: pip install -r requirements_test.txt
-      - run: ruff check . && ruff format --check .
-      - run: pytest -q
+          python-version: "3.14.10"
+      - name: Require reviewed library repository
+        env:
+          LIBRARY_REPOSITORY: ${{ vars.HARDENED_LIBRARY_REPOSITORY }}
+        run: test -n "$LIBRARY_REPOSITORY"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HARDENED_LIBRARY_REPOSITORY }}
+          ref: 68794c85b10f9c3ffa004351c5ffc6a4fb6bff54
+          path: .reviewed-library
+          persist-credentials: false
+      - name: Verify and install reviewed library
+        run: |
+          test "$(git -C .reviewed-library rev-parse HEAD)" = 68794c85b10f9c3ffa004351c5ffc6a4fb6bff54
+          python -c "import runpy; from pathlib import Path; m = runpy.run_path('custom_components/amazon_smart_devices/library_identity.py'); assert m['library_matches'](Path('.reviewed-library/src/aioamazondevices'))"
+          python -m pip install -r requirements_test.txt ./.reviewed-library
+          python -m pip check
+          python -c "import homeassistant; from custom_components.amazon_smart_devices.library_identity import require_reviewed_library; require_reviewed_library()"
+      - run: ruff check custom_components tests scripts && ruff format --check custom_components tests scripts
+      - run: python -m pytest -q --disable-socket --allow-unix-socket
+      - run: python scripts/discover.py --help
