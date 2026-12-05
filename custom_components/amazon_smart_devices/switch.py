@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from aioamazondevices.exceptions import AmazonError
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -65,12 +64,15 @@ class AmazonSmartPlugSwitch(AmazonSmartDeviceEntity, SwitchEntity):
             await self.coordinator.client.async_set_feature(
                 self.endpoint_id, POWER_FEATURE, "turnOn" if on else "turnOff"
             )
-        except (AmazonError, ValueError) as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="action_failed",
-                translation_placeholders={"error": str(err)},
-            ) from err
-        self.coordinator.async_set_optimistic(
-            self.endpoint_id, with_power_state(self.endpoint_state or {}, on)
+        except Exception:  # noqa: BLE001 - command boundary must not expose raw errors
+            pass
+        else:
+            self.coordinator.async_set_optimistic(
+                self.endpoint_id, with_power_state(self.endpoint_state or {}, on)
+            )
+            return
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="action_failed",
+            translation_placeholders={"error": "Amazon command failed"},
         )

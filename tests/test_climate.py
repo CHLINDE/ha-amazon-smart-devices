@@ -11,9 +11,10 @@ from homeassistant.components.climate import (
     SERVICE_SET_FAN_MODE,
     SERVICE_SET_HVAC_MODE,
     SERVICE_SET_TEMPERATURE,
+    HVACAction,
     HVACMode,
 )
-from homeassistant.const import ATTR_ENTITY_ID, ATTR_TEMPERATURE
+from homeassistant.const import ATTR_ENTITY_ID, ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
@@ -21,6 +22,10 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.amazon_smart_devices.api import THERMOSTAT_FEATURE
+from custom_components.amazon_smart_devices.climate import (
+    AmazonThermostat,
+    _restore_remembered,
+)
 
 THERMO_ID = "amzn1.alexa.endpoint.11111111-2222-3333-4444-555555555555"
 ENTITY_ID = "climate.hallway_thermostat"
@@ -263,3 +268,209 @@ async def test_mode_switch_restores_remembered_setpoint(
         {"targetSetpoint": {"value": 68.0, "scale": "FAHRENHEIT"}},
     )
     assert hass.states.get(ENTITY_ID).attributes[ATTR_TEMPERATURE] == 68
+
+
+def test_restore_setpoint_schema() -> None:
+    """Old ambiguous units and malformed values are not restored."""
+    assert _restore_remembered({"heat": 68}) == {}
+    assert _restore_remembered(None) == {}
+    assert _restore_remembered({"setpoint_scale": "FAHRENHEIT", "heat": 68}) == {}
+    assert (
+        _restore_remembered({"setpoint_scale": "CELSIUS", "heat": True, "cool": "24"})
+        == {}
+    )
+    assert (
+        _restore_remembered(
+            {"setpoint_scale": "CELSIUS", "heat": float("nan"), "cool": float("inf")}
+        )
+        == {}
+    )
+    assert _restore_remembered(
+        {"setpoint_scale": "CELSIUS", "heat": 20, "cool": 24, "other": 123}
+    ) == {"heat": 20.0, "cool": 24.0}
+
+
+async def test_mixed_temperature_scales_and_limits(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states: dict,
+) -> None:
+    """Measured values and advertised limits use the setpoint's native unit."""
+    features = states[THERMO_ID]["features"]
+    features[1]["properties"][0]["value"] = {"value": 20, "scale": "CELSIUS"}
+    features[0]["properties"].append(
+        {
+            "name": "allowedRange",
+            "thermostatAllowedTemperatureRangeValue": {
+                "heating": {
+                    "minimum": {"value": 5, "scale": "CELSIUS"},
+                    "maximum": {"value": 30, "scale": "CELSIUS"},
+                },
+            },
+        }
+    )
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert entity.current_temperature == 68
+    assert entity.target_temperature == 68
+    assert entity.min_temp == 41
+    assert entity.max_temp == 86
+    with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
+        await entity.async_set_temperature(temperature=75)
+        command.assert_awaited_once_with(
+            THERMO_ID,
+            THERMOSTAT_FEATURE,
+            "setTargetSetpoint",
+            {"targetSetpoint": {"value": 75, "scale": "FAHRENHEIT"}},
+        )
+        command.reset_mock()
+        with pytest.raises(HomeAssistantError):
+            await entity.async_set_temperature(temperature=87)
+        command.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"temperature": float("nan")},
+        {"temperature": float("inf")},
+        {"temperature": True},
+        {"temperature": "72"},
+        {"temperature": 1000},
+        {"temperature": -1000},
+        {"target_temp_low": 72},
+        {"target_temp_high": 77},
+        {"target_temp_low": 77, "target_temp_high": 70},
+        {"temperature": 72, "target_temp_low": 70, "target_temp_high": 77},
+    ],
+)
+async def test_invalid_temperature_does_not_send(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    kwargs: dict,
+) -> None:
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    before = entity.endpoint_state
+    with (
+        patch(SET_FEATURE, AsyncMock(return_value={})) as command,
+        pytest.raises(HomeAssistantError),
+    ):
+        await entity.async_set_temperature(**kwargs)
+    command.assert_not_awaited()
+    assert entity.endpoint_state is before
+
+
+async def test_no_reported_scale_does_not_send_temperature(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    coordinator.data = {**coordinator.data, THERMO_ID: {"features": []}}
+    entity = AmazonThermostat(coordinator, THERMO_ID)
+    entity.hass = hass
+    with (
+        patch(SET_FEATURE, AsyncMock(return_value={})) as command,
+        pytest.raises(HomeAssistantError),
+    ):
+        await entity.async_set_temperature(temperature=72)
+    command.assert_not_awaited()
+
+
+async def test_invalid_modes_and_unknown_stage(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states: dict,
+) -> None:
+    props = [
+        {"name": "coolerStage", "coolerStageValue": {"value": "OFF"}},
+        {
+            "name": "primaryHeaterStage",
+            "primaryHeaterStageValue": {"value": "UNRECOGNIZED"},
+        },
+    ]
+    states[THERMO_ID]["features"].append({"name": "hvac", "properties": props})
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    assert entity.hvac_action is None
+    props[0]["coolerStageValue"]["value"] = "ON"
+    props[1]["primaryHeaterStageValue"]["value"] = "ON"
+    assert entity.hvac_action is None
+    props[0]["coolerStageValue"]["value"] = "OFF"
+    assert entity.hvac_action == HVACAction.HEATING
+    with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
+        with pytest.raises(HomeAssistantError):
+            await entity.async_set_hvac_mode("invalid")
+        with pytest.raises(HomeAssistantError):
+            await entity.async_set_fan_mode("invalid")
+        command.assert_not_awaited()
+
+
+async def test_remembered_setpoint_survives_scale_change(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states: dict,
+) -> None:
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    entity._remember_current()
+    assert entity.extra_restore_state_data.as_dict() == {
+        "setpoint_scale": "CELSIUS",
+        "heat": 20.0,
+    }
+    props = states[THERMO_ID]["features"][0]["properties"]
+    props[0]["thermostatModeValue"] = "COOL"
+    props[1]["value"] = {"value": 24, "scale": "CELSIUS"}
+    with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
+        await entity.async_set_hvac_mode(HVACMode.HEAT)
+    assert command.await_count == 2
+    command.assert_awaited_with(
+        THERMO_ID,
+        THERMOSTAT_FEATURE,
+        "setTargetSetpoint",
+        {"targetSetpoint": {"value": 20.0, "scale": "CELSIUS"}},
+    )
+    assert entity.target_temperature == 20.0
+
+
+@pytest.mark.parametrize("error_type", [ValueError, RuntimeError])
+async def test_climate_command_error_is_sanitized(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    error_type: type[Exception],
+) -> None:
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    before = entity.endpoint_state
+    marker = "SYNTHETIC_CLIMATE_SECRET"
+    with (
+        patch(SET_FEATURE, AsyncMock(side_effect=error_type(marker))),
+        pytest.raises(HomeAssistantError) as caught,
+    ):
+        await entity.async_set_temperature(temperature=72)
+    error = caught.value
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.translation_placeholders == {"error": "Amazon command failed"}
+    assert entity.endpoint_state is before

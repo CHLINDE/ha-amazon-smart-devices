@@ -29,6 +29,9 @@ from custom_components.amazon_smart_devices.api import (
     DeviceKind,
 )
 from custom_components.amazon_smart_devices.const import CONF_LOGIN_DATA, DOMAIN
+from custom_components.amazon_smart_devices.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 from .conftest import LOGIN_DATA
 
@@ -133,7 +136,7 @@ async def test_diagnostics_redacts(
     mock_client: MagicMock,
     config_entry: MockConfigEntry,
 ) -> None:
-    """Diagnostics carry the raw payload with identifiers redacted."""
+    """Diagnostics expose only allowlisted aggregate values."""
     config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     diag = await get_diagnostics_for_config_entry(hass, hass_client, config_entry)
@@ -146,11 +149,13 @@ async def test_diagnostics_redacts(
     assert "refresh_token" not in text
     assert diag["endpoint_summary"] == {"LIGHT": 1, "SMARTPLUG": 2, "THERMOSTAT": 1}
     assert diag["device_kinds"] == ["smart_plug", "thermostat"]
-    assert diag["device_state"][0]["features"][0]["name"] == "thermostat"
-    assert [a["friendlyName"] for a in diag["phoenix_devices"]] == [
-        "Hallway Thermostat",
-        "Coffee Maker",
-    ]
+    assert diag["state_summary"] == {"reachable": 1, "unreachable": 0, "unknown": 1}
+    assert "entry" not in diag
+    assert "device_endpoints" not in diag
+    assert "device_state" not in diag
+    assert "phoenix_devices" not in diag
+    assert "Hallway Thermostat" not in text
+    assert "Coffee Maker" not in text
 
 
 @pytest.mark.parametrize(
@@ -383,3 +388,26 @@ async def test_unsuccessful_unload_keeps_entry_session(
         assert not session.closed
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     assert session.closed
+
+
+async def test_diagnostics_uses_only_allowed_cached_data(hass: HomeAssistant) -> None:
+    """Unknown keys, identifiers, and arbitrary remote values never enter exports."""
+    marker = "SYNTHETIC_DIAGNOSTICS_SECRET"
+    entry = MagicMock()
+    coordinator = entry.runtime_data
+    coordinator.rich_state_supported = True
+    coordinator.last_update_success = False
+    coordinator.endpoint_summary = {"SMARTPLUG": 1, marker: 2, "THERMOSTAT": True}
+    coordinator.kinds = {marker: DeviceKind.SMART_PLUG, "other": marker}
+    coordinator.data = {marker: {"unknown": {"secret": marker}}}
+    coordinator.devices = {marker: {"friendlyName": marker}}
+    entry.as_dict.return_value = {"secret": marker}
+    result = await async_get_config_entry_diagnostics(hass, entry)
+    assert marker not in str(result)
+    assert result["endpoint_summary"] == {"SMARTPLUG": 1, "OTHER": 2}
+    assert result["device_kinds"] == ["smart_plug"]
+    assert result["state_summary"] == {"reachable": 0, "unreachable": 0, "unknown": 1}
+    assert result["rich_state_supported"] is True
+    assert result["last_update_success"] is False
+    entry.as_dict.assert_not_called()
+    coordinator.client.async_get_phoenix.assert_not_called()

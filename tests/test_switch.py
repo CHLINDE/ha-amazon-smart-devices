@@ -22,6 +22,7 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.amazon_smart_devices.api import POWER_FEATURE
+from custom_components.amazon_smart_devices.switch import AmazonSmartPlugSwitch
 
 PLUG_ID = "amzn1.alexa.endpoint.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 ENTITY_ID = "switch.coffee_maker"
@@ -159,3 +160,29 @@ async def test_invalid_reported_reachability_is_unavailable(
     await _setup(hass, config_entry)
     assert hass.states.get(ENTITY_ID).state == STATE_UNAVAILABLE
     assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize("error_type", [CannotConnect, ValueError, RuntimeError])
+async def test_switch_command_error_is_sanitized(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    error_type: type[Exception],
+) -> None:
+    await _setup(hass, config_entry)
+    entity = AmazonSmartPlugSwitch(config_entry.runtime_data, PLUG_ID)
+    before = entity.endpoint_state
+    marker = "SYNTHETIC_SWITCH_SECRET"
+    with (
+        patch(SET_FEATURE, AsyncMock(side_effect=error_type(marker))),
+        pytest.raises(HomeAssistantError) as caught,
+    ):
+        await entity.async_turn_off()
+    error = caught.value
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.translation_placeholders == {"error": "Amazon command failed"}
+    assert entity.endpoint_state is before

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from aioamazondevices.exceptions import AmazonError
 from homeassistant.components.climate import (
     ATTR_TARGET_TEMP_HIGH,
     ATTR_TARGET_TEMP_LOW,
@@ -69,7 +69,71 @@ SCALE_TO_UNIT = {
     "FAHRENHEIT": UnitOfTemperature.FAHRENHEIT,
     "CELSIUS": UnitOfTemperature.CELSIUS,
 }
-UNIT_TO_SCALE = {v: k for k, v in SCALE_TO_UNIT.items()}
+
+
+def _finite(value: Any) -> float | None:
+    """Accept only finite numeric values, not booleans or numeric strings."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _convert(value: float, source: str, target: str) -> float | None:
+    """Convert a validated temperature to a supported scale."""
+    if source not in SCALE_TO_UNIT or target not in SCALE_TO_UNIT:
+        return None
+    if source == target:
+        return _finite(value)
+    result = (value - 32) / 1.8 if source == "FAHRENHEIT" else value * 1.8 + 32
+    return _finite(result)
+
+
+def _restore_remembered(data: Any) -> dict[str, float]:
+    """Only restore finite values from the explicit Celsius schema."""
+    if not isinstance(data, dict) or data.get("setpoint_scale") != "CELSIUS":
+        return {}
+    return {
+        key: value
+        for key in ("heat", "cool")
+        if (value := _finite(data.get(key))) is not None
+    }
+
+
+def _range_scale(state: dict[str, Any] | None, kind: str) -> str | None:
+    """Read the scale of the unique range already validated by allowed_range."""
+    features = (state or {}).get("features")
+    if not isinstance(features, list):
+        return None
+    for feature in features:
+        if not isinstance(feature, dict) or feature.get("name") != THERMOSTAT_FEATURE:
+            continue
+        properties = feature.get("properties")
+        if not isinstance(properties, list):
+            continue
+        for prop in properties:
+            if (
+                isinstance(prop, dict)
+                and "thermostatAllowedTemperatureRangeValue" in prop
+            ):
+                # Called only after allowed_range validates this exact property.
+                minimum = prop["thermostatAllowedTemperatureRangeValue"][kind][
+                    "minimum"
+                ]
+                scale = minimum.get("scale")
+                return scale.upper() if isinstance(scale, str) else None
+    return None
+
+
+def _invalid_command() -> HomeAssistantError:
+    return HomeAssistantError(
+        translation_domain=DOMAIN,
+        translation_key="action_failed",
+        translation_placeholders={"error": "Invalid or unsupported thermostat command"},
+    )
 
 
 async def async_setup_entry(
@@ -121,15 +185,13 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
     @property
     def extra_restore_state_data(self) -> ExtraStoredData:
         """Persist the remembered setpoints across restarts."""
-        return RestoredExtraData(dict(self._remembered))
+        return RestoredExtraData({"setpoint_scale": "CELSIUS", **self._remembered})
 
     async def async_added_to_hass(self) -> None:
         """Restore the remembered setpoints, then learn from the current state."""
         await super().async_added_to_hass()
         if (extra := await self.async_get_last_extra_data()) is not None:
-            self._remembered = {
-                k: float(v) for k, v in extra.as_dict().items() if v is not None
-            }
+            self._remembered = _restore_remembered(extra.as_dict())
         self._remember_current()
 
     @callback
@@ -141,28 +203,46 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         """Record the setpoints Alexa reports for the mode it is in."""
         if self._switching:
             return
-        if (mode := thermostat_mode(self.endpoint_state)) in ("HEAT", "COOL"):
+        mode = thermostat_mode(self.endpoint_state)
+        if mode in ("HEAT", "COOL"):
             if setpoint := target_setpoint(self.endpoint_state):
-                self._remembered[mode.lower()] = setpoint[0]
-        elif points := auto_setpoints(self.endpoint_state):
-            self._remembered["heat"] = points[0][0]
-            self._remembered["cool"] = points[1][0]
+                self._remember(mode.lower(), setpoint)
+        elif mode == "AUTO" and (points := auto_setpoints(self.endpoint_state)):
+            self._remember("heat", points[0])
+            self._remember("cool", points[1])
+
+    def _remember(self, key: str, point: tuple[float, str]) -> None:
+        if (value := _convert(*point, "CELSIUS")) is not None:
+            self._remembered[key] = value
+
+    def _reported_scale(self) -> str | None:
+        state = self.endpoint_state
+        points = auto_setpoints(state)
+        target = target_setpoint(state)
+        reading = current_temperature(state)
+        if thermostat_mode(state) == "AUTO" and points:
+            return points[0][1]
+        if target:
+            return target[1]
+        if points:
+            return points[0][1]
+        return reading[1] if reading else None
 
     @property
     def temperature_unit(self) -> str:
-        """Return the unit Alexa reports in (Fahrenheit until proven otherwise)."""
-        reading = current_temperature(self.endpoint_state) or target_setpoint(
-            self.endpoint_state
-        )
-        return SCALE_TO_UNIT.get(
-            reading[1] if reading else "", UnitOfTemperature.FAHRENHEIT
-        )
+        """Expose the reported setpoint scale, or a display-only default."""
+        return SCALE_TO_UNIT[self._reported_scale() or "FAHRENHEIT"]
+
+    def _display_temperature(self, point: tuple[float, str] | None) -> float | None:
+        if point is None:
+            return None
+        return _convert(*point, self._reported_scale() or "FAHRENHEIT")
 
     @property
     def current_temperature(self) -> float | None:
         """Return the measured temperature."""
         reading = current_temperature(self.endpoint_state)
-        return reading[0] if reading else None
+        return self._display_temperature(reading)
 
     @property
     def target_temperature(self) -> float | None:
@@ -170,19 +250,19 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         if self.hvac_mode is HVACMode.HEAT_COOL:
             return None
         setpoint = target_setpoint(self.endpoint_state)
-        return setpoint[0] if setpoint else None
+        return self._display_temperature(setpoint)
 
     @property
     def target_temperature_low(self) -> float | None:
         """Return the Auto-mode heat setpoint."""
         points = auto_setpoints(self.endpoint_state)
-        return points[0][0] if points else None
+        return self._display_temperature(points[0] if points else None)
 
     @property
     def target_temperature_high(self) -> float | None:
         """Return the Auto-mode cool setpoint."""
         points = auto_setpoints(self.endpoint_state)
-        return points[1][0] if points else None
+        return self._display_temperature(points[1] if points else None)
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -196,13 +276,15 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
             return HVACAction.OFF
         cooling = hvac_stage(self.endpoint_state, "coolerStage")
         heating = hvac_stage(self.endpoint_state, "primaryHeaterStage")
-        if cooling is None and heating is None:
+        if cooling not in (None, "OFF", "ON") or heating not in (None, "OFF", "ON"):
             return None
-        if cooling not in (None, "OFF"):
+        if cooling == heating == "ON":
+            return None
+        if cooling == "ON":
             return HVACAction.COOLING
-        if heating not in (None, "OFF"):
+        if heating == "ON":
             return HVACAction.HEATING
-        return HVACAction.IDLE
+        return HVACAction.IDLE if cooling == heating == "OFF" else None
 
     @property
     def min_temp(self) -> float:
@@ -216,12 +298,35 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
 
     def _limit(self, index: int, default: float) -> float:
         kind = "cooling" if self.hvac_mode is HVACMode.COOL else "heating"
-        if (limits := allowed_range(self.endpoint_state, kind)) is None:
-            return default
-        return limits[index]
+        limits = self._limits(kind)
+        return limits[index] if limits is not None else default
+
+    def _limits(self, kind: str) -> tuple[float, float] | None:
+        state = self.endpoint_state
+        limits = allowed_range(state, kind)
+        scale = self._reported_scale()
+        if limits is None or scale is None:
+            return None
+        source = _range_scale(state, kind) or scale
+        low = _convert(limits[0], source, scale)
+        high = _convert(limits[1], source, scale)
+        if low is None or high is None:
+            return None
+        return low, high
+
+    def _valid_setpoint(self, value: Any, kind: str) -> bool:
+        number = _finite(value)
+        if number is None or self._reported_scale() is None:
+            return False
+        limits = self._limits(kind)
+        if limits is None:
+            limits = (super().min_temp, super().max_temp)
+        return limits[0] <= number <= limits[1]
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set the thermostat mode."""
+        if not isinstance(hvac_mode, str) or hvac_mode not in HVAC_TO_ALEXA:
+            raise _invalid_command()
         mode = HVAC_TO_ALEXA[hvac_mode]
         self._remember_current()
         self._switching = True
@@ -232,11 +337,7 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
             await self._async_restore_setpoint(mode, state)
         finally:
             self._switching = False
-        if hvac_mode is HVACMode.HEAT_COOL:
-            # The low/high setpoints only exist once Alexa is in Auto, so the
-            # optimistic state cannot supply them; fetch them in the background.
-            self.hass.async_create_task(self.coordinator.async_request_refresh())
-        if hvac_mode is HVACMode.HEAT_COOL:
+        if mode == "AUTO":
             # The low/high setpoints only exist once Alexa is in Auto, so the
             # optimistic state cannot supply them; fetch them in the background.
             self.hass.async_create_task(self.coordinator.async_request_refresh())
@@ -247,9 +348,13 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         current = target_setpoint(state)
         if mode not in ("HEAT", "COOL") or remembered is None or current is None:
             return
-        if remembered == current[0]:
-            return
         scale = current[1]
+        remembered = _convert(remembered, "CELSIUS", scale)
+        kind = "heating" if mode == "HEAT" else "cooling"
+        if remembered is None or not self._valid_setpoint(remembered, kind):
+            return
+        if math.isclose(remembered, current[0], rel_tol=0, abs_tol=1e-8):
+            return
         await self._async_command(
             "setTargetSetpoint",
             {"targetSetpoint": {"value": remembered, "scale": scale}},
@@ -265,6 +370,8 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set the fan mode."""
+        if not isinstance(fan_mode, str) or fan_mode not in FAN_TO_ALEXA:
+            raise _invalid_command()
         mode = FAN_TO_ALEXA[fan_mode]
         await self._async_command(
             "setMode", {"mode": mode}, MODE_FEATURE, instance=FAN_INSTANCE
@@ -275,10 +382,22 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set the target temperature."""
-        scale = UNIT_TO_SCALE[UnitOfTemperature(self.temperature_unit)]
+        scale = self._reported_scale()
         low = kwargs.get(ATTR_TARGET_TEMP_LOW)
         high = kwargs.get(ATTR_TARGET_TEMP_HIGH)
-        if low is not None and high is not None:
+        temperature = kwargs.get(ATTR_TEMPERATURE)
+        if low is None and high is None and temperature is None:
+            return
+        if scale is None:
+            raise _invalid_command()
+        if low is not None or high is not None:
+            if (
+                temperature is not None
+                or not self._valid_setpoint(low, "heating")
+                or not self._valid_setpoint(high, "cooling")
+                or low > high
+            ):
+                raise _invalid_command()
             await self._async_command(
                 "setTargetSetpoint",
                 {
@@ -291,8 +410,9 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
                 with_auto_setpoints(self.endpoint_state or {}, low, high, scale),
             )
             return
-        if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
-            return
+        kind = "cooling" if self.hvac_mode is HVACMode.COOL else "heating"
+        if not self._valid_setpoint(temperature, kind):
+            raise _invalid_command()
         await self._async_command(
             "setTargetSetpoint",
             {"targetSetpoint": {"value": temperature, "scale": scale}},
@@ -317,9 +437,12 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
                 payload,
                 **({"instance": instance} if instance else {}),
             )
-        except (AmazonError, ValueError) as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="action_failed",
-                translation_placeholders={"error": str(err)},
-            ) from err
+        except Exception:  # noqa: BLE001 - command boundary must not expose raw errors
+            pass
+        else:
+            return
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="action_failed",
+            translation_placeholders={"error": "Amazon command failed"},
+        )

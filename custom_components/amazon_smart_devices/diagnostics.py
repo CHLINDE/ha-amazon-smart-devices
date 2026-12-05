@@ -1,40 +1,17 @@
-"""Diagnostics for Amazon Smart Devices.
-
-This is also the Milestone-1 capture path for people running Home Assistant
-OS: install the integration, then Settings -> Devices & services -> Amazon
-Smart Devices -> ... -> Download diagnostics. The file contains the raw
-GraphQL metadata and live state of every supported device, identifiers
-redacted.
-"""
+"""Privacy-minimized, cached diagnostics for Amazon Smart Devices."""
 
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from homeassistant.components.diagnostics import async_redact_data
-from homeassistant.const import CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from .api import parse_phoenix, phoenix_is_supported
-from .const import CONF_LOGIN_DATA
+from .api import DeviceKind, is_reachable
 from .coordinator import SmartDevicesConfigEntry
 
-TO_REDACT = {
-    CONF_USERNAME,
-    CONF_LOGIN_DATA,
-    "serialNumber",
-    "endpointId",
-    "entityId",
-    "applianceId",
-    "id",
-    "customerId",
-    "deviceOwnerCustomerId",
-    "macAddress",
-    "ssid",
-    "title",
-    "unique_id",
-}
+# Unknown server-provided category names can themselves contain personal data.
+_CATEGORIES = frozenset({"LIGHT", "SMARTPLUG", "THERMOSTAT", "UNKNOWN"})
 
 
 def _lib_version() -> str:
@@ -44,34 +21,35 @@ def _lib_version() -> str:
         return "unknown"
 
 
+def _safe_summary(summary: dict[str, int]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for key, count in summary.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            continue
+        category = key if key in _CATEGORIES else "OTHER"
+        result[category] = result.get(category, 0) + count
+    return result
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: SmartDevicesConfigEntry
 ) -> dict[str, Any]:
-    """Return diagnostics for a config entry."""
+    """Export only cached, aggregate values, never raw account/device payloads."""
     coordinator = entry.runtime_data
-
-    phoenix: Any
-    try:
-        phoenix = [
-            a
-            for a in parse_phoenix(await coordinator.client.async_get_phoenix())
-            if phoenix_is_supported(a)
-        ]
-    except Exception as err:  # noqa: BLE001 - diagnostics must not fail
-        phoenix = {"error": repr(err)}
-
-    return async_redact_data(
-        {
-            "entry": entry.as_dict(),
-            "aioamazondevices_version": _lib_version(),
-            "rich_state_supported": coordinator.rich_state_supported,
-            "last_update_success": coordinator.last_update_success,
-            "endpoint_summary": coordinator.endpoint_summary,
-            # Lists, not dicts keyed by endpoint id, so ids get redacted.
-            "device_kinds": sorted(coordinator.kinds.values()),
-            "device_endpoints": list(coordinator.devices.values()),
-            "device_state": list((coordinator.data or {}).values()),
-            "phoenix_devices": phoenix,
-        },
-        TO_REDACT,
-    )
+    counts = {"reachable": 0, "unreachable": 0, "unknown": 0}
+    for state in (coordinator.data or {}).values():
+        reachable = is_reachable(state)
+        key = {True: "reachable", False: "unreachable", None: "unknown"}[reachable]
+        counts[key] += 1
+    return {
+        "aioamazondevices_version": _lib_version(),
+        "rich_state_supported": coordinator.rich_state_supported is True,
+        "last_update_success": coordinator.last_update_success is True,
+        "endpoint_summary": _safe_summary(coordinator.endpoint_summary),
+        "device_kinds": sorted(
+            kind.value
+            for kind in coordinator.kinds.values()
+            if isinstance(kind, DeviceKind)
+        ),
+        "state_summary": counts,
+    }
