@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,7 +41,7 @@ def soup(html: str) -> BeautifulSoup:
 
 
 def test_fingerprint_matches_installed_library() -> None:
-    """Drift guard: fails when aioamazondevices changes its login code.
+    """Drift guard: fails when the reviewed library login source changes.
 
     If this fails after a library upgrade, diff aioamazondevices/login.py
     against login.py here, re-sync, then update MIRRORED_LOGIN_FINGERPRINT.
@@ -79,6 +80,7 @@ def _api(responses: list[tuple[BeautifulSoup, Any]]) -> MagicMock:
     login._create_code_verifier = MagicMock(return_value=b"verifier")
     login._get_request_from_soup = real._get_request_from_soup
     login._get_inputs_from_soup = real._get_inputs_from_soup
+    login._extract_code_from_url = real._extract_code_from_url
     login._register_device = AsyncMock(return_value={"customer_info": {"user_id": "u"}})
     login._domain_refresh_auth_cookies = AsyncMock()
     login._register_device_capabilities = AsyncMock()
@@ -88,6 +90,7 @@ def _api(responses: list[tuple[BeautifulSoup, Any]]) -> MagicMock:
         domain="com",
         retail_site_url=URL("https://www.amazon.com/"),
         login_stored_data={},
+        clear_login_password=MagicMock(),
     )
     return api
 
@@ -100,14 +103,18 @@ async def test_two_step_happy_path() -> None:
     """Credentials, then code, then the library's registration sequence."""
     landing = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=AUTH"
     api = _api([(soup(""), _resp(landing))])
-    api.login._oauth_login = AsyncMock(return_value=(URL("x"), soup(OTP_PAGE)))
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/signin"), soup(OTP_PAGE))
+    )
     two_step = TwoStepLogin(api)
 
     await two_step.async_submit_credentials()
     api._http_wrapper.session_request.assert_not_called()  # no code sent yet
+    api._session_state_data.clear_login_password.assert_called()
 
     data = await two_step.async_submit_otp(" 123456 ")
     sent = api._http_wrapper.session_request.call_args.kwargs
+    assert sent["fail_fast"] is True
     assert sent["method"] == "post"
     assert sent["url"] == URL("https://www.amazon.com/ap/signin")
     assert sent["input_data"] == {
@@ -123,13 +130,21 @@ async def test_two_step_happy_path() -> None:
     api.login._register_device_capabilities.assert_awaited_once()
     api.login.obtain_account_customer_id.assert_awaited_once()
     assert data == {"customer_info": {"user_id": "u"}, "site": "https://www.amazon.com"}
+    assert two_step._verifier is None
+    assert two_step._otp_page is None
+    assert two_step._otp_url is None
+    with pytest.raises(CannotAuthenticate):
+        await two_step.async_submit_otp("123456")
 
 
 async def test_two_step_captcha_retries_in_japanese_then_succeeds() -> None:
     """Mirror the library: captcha -> retry with ja_JP once."""
     api = _api([])
     api.login._oauth_login = AsyncMock(
-        side_effect=[(URL("x"), soup(CAPTCHA_PAGE)), (URL("x"), soup(OTP_PAGE))]
+        side_effect=[
+            (URL("https://www.amazon.com/ap/signin"), soup(CAPTCHA_PAGE)),
+            (URL("https://www.amazon.com/ap/signin"), soup(OTP_PAGE)),
+        ]
     )
     await TwoStepLogin(api).async_submit_credentials()
     assert api.login._oauth_login.await_args_list[1].kwargs == {
@@ -147,7 +162,9 @@ async def test_two_step_wrong_code_then_retry() -> None:
             (soup(""), _resp(landing)),
         ]
     )
-    api.login._oauth_login = AsyncMock(return_value=(URL("x"), soup(OTP_PAGE)))
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/signin"), soup(OTP_PAGE))
+    )
     two_step = TwoStepLogin(api)
     await two_step.async_submit_credentials()
 
@@ -179,3 +196,101 @@ async def test_create_login_falls_back_on_drift() -> None:
     api.login.login_mode_interactive.assert_not_called()
     assert await fallback.async_submit_otp(" 42 ") == {"ok": 1}
     api.login.login_mode_interactive.assert_awaited_once_with("42")
+
+
+@pytest.mark.parametrize(
+    "error", [CannotAuthenticate("synthetic"), asyncio.CancelledError()]
+)
+async def test_credentials_failure_discards_password_and_challenge(
+    error: BaseException,
+) -> None:
+    """An interrupted credentials step cannot be resumed."""
+    api = _api([])
+    api.login._oauth_login = AsyncMock(side_effect=error)
+    login = TwoStepLogin(api)
+    with pytest.raises(type(error)):
+        await login.async_submit_credentials()
+    api._session_state_data.clear_login_password.assert_called()
+    assert login._verifier is None
+    assert login._otp_page is None
+    with pytest.raises(CannotAuthenticate):
+        await login.async_submit_credentials()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid/ap/maplanding?openid.oa2.authorization_code=AUTH",
+        "https://www.amazon.com/ap/signin?openid.oa2.authorization_code=AUTH",
+        "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=AUTH&openid.oa2.authorization_code=OTHER",
+    ],
+)
+async def test_invalid_callback_discards_attempt(url: str) -> None:
+    """Do not register against a malformed callback."""
+    api = _api([(soup(OTP_PAGE), _resp(url))])
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/signin"), soup(OTP_PAGE))
+    )
+    login = TwoStepLogin(api)
+    await login.async_submit_credentials()
+    with pytest.raises(CannotAuthenticate):
+        await login.async_submit_otp("123456")
+    api.login._register_device.assert_not_called()
+    assert login._verifier is None
+    assert login._otp_page is None
+
+
+async def test_relative_otp_form_uses_response_url() -> None:
+    """Resolve relative form actions against the actual OTP response URL."""
+    page = OTP_PAGE.replace("https://www.amazon.com/ap/signin", "submit")
+    api = _api(
+        [
+            (
+                soup(""),
+                _resp(
+                    "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=AUTH"
+                ),
+            )
+        ]
+    )
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/mfa/challenge"), soup(page))
+    )
+    login = TwoStepLogin(api)
+    await login.async_submit_credentials()
+    await login.async_submit_otp("123456")
+    assert api._http_wrapper.session_request.await_args.kwargs["url"] == URL(
+        "https://www.amazon.com/ap/mfa/submit"
+    )
+
+
+async def test_invalid_otp_form_origin_is_rejected() -> None:
+    """An attacker-controlled form action cannot receive the code."""
+    api = _api([])
+    api.login._oauth_login = AsyncMock(
+        return_value=(
+            URL("https://www.amazon.com/ap/signin"),
+            soup(OTP_PAGE.replace("www.amazon.com", "example.invalid")),
+        )
+    )
+    login = TwoStepLogin(api)
+    with pytest.raises(CannotAuthenticate):
+        await login.async_submit_credentials()
+    assert login._verifier is None
+    api._http_wrapper.session_request.assert_not_called()
+
+
+async def test_one_shot_failure_requires_new_instance() -> None:
+    """The library clears credentials even when the public login fails."""
+    api = _api([])
+    api.login.login_mode_interactive = AsyncMock(
+        side_effect=CannotAuthenticate("synthetic")
+    )
+    login = OneShotLogin(api)
+    await login.async_submit_credentials()
+    with pytest.raises(CannotAuthenticate):
+        await login.async_submit_otp("123456")
+    api._session_state_data.clear_login_password.assert_called()
+    with pytest.raises(CannotAuthenticate):
+        await login.async_submit_otp("654321")
+    api.login.login_mode_interactive.assert_awaited_once()

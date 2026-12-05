@@ -82,6 +82,8 @@ async def test_two_screen_success(
 
     result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
     mock_login.async_submit_otp.assert_awaited_once_with("123456")
+    mock_login.discard.assert_called_once()
+    mock_echo_api._session_state_data.clear_login_password.assert_called_once()
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == TEST_USERNAME
     assert result["result"].unique_id == TEST_USER_ID
@@ -114,6 +116,7 @@ async def test_credentials_errors_stay_on_first_screen(
     )
     assert result["step_id"] == "user"
     assert result["errors"] == {"base": error}
+    mock_login.discard.assert_called_once()
     mock_login.async_submit_otp.assert_not_called()
 
     mock_login.async_submit_credentials.side_effect = None
@@ -138,6 +141,7 @@ async def test_wrong_code_retry(
     result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
     assert result["step_id"] == "otp"
     assert result["errors"] == {"base": "invalid_otp"}
+    mock_login.discard.assert_not_called()
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_CODE: "654321"}
@@ -254,3 +258,112 @@ async def test_reauth_wrong_account(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_account"
     assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+
+
+async def test_otp_transport_failure_restarts_login(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """A failed transport must not reuse a possibly consumed challenge."""
+    mock_login.async_submit_otp.side_effect = CannotConnect("synthetic")
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "cannot_connect"}
+    mock_login.discard.assert_called_once()
+    mock_client.list.assert_not_awaited()
+
+
+async def test_discovery_failure_does_not_repeat_registration(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """A completed OTP cannot be replayed after discovery fails."""
+    mock_client.list.side_effect = CannotConnect("synthetic")
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["step_id"] == "user"
+    mock_login.discard.assert_called_once()
+    mock_login.async_submit_otp.assert_awaited_once()
+
+
+async def test_unknown_login_error_does_not_log_secret(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown exception messages must not reach logs."""
+    marker = "SYNTHETIC_CREDENTIAL_MARKER"
+    mock_login.async_submit_credentials.side_effect = RuntimeError(marker)
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+    assert result["errors"] == {"base": "unknown"}
+    assert marker not in caplog.text
+    mock_login.discard.assert_called_once()
+
+
+async def test_invalid_account_id_restarts_flow(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """A malformed account identifier must not be persisted."""
+    mock_login.async_submit_otp.return_value = {"customer_info": {"user_id": " "}}
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "cannot_retrieve_data"}
+    mock_client.list.assert_not_awaited()
+    mock_login.discard.assert_called_once()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_owned_login_session_lifetime(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+    *,
+    retry: bool,
+) -> None:
+    """Keep the dedicated session only until the OTP attempt is terminal."""
+    session = MagicMock()
+    session.close = AsyncMock()
+    if retry:
+        mock_login.async_submit_otp.side_effect = [InvalidOtp("synthetic"), LOGIN_DATA]
+    with patch(
+        "custom_components.amazon_smart_devices.config_flow.aiohttp_client.async_create_clientsession",
+        return_value=session,
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], CREDENTIALS
+        )
+        session.close.assert_not_awaited()
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+        if retry:
+            assert result["step_id"] == "otp"
+            session.close.assert_not_awaited()
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], CODE
+            )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    session.close.assert_awaited_once()

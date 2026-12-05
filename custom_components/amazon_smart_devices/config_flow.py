@@ -15,6 +15,7 @@ registration, split in two by ``login.py``. See README "Authentication".
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from aioamazondevices.exceptions import (
     CannotRetrieveData,
 )
 from aioamazondevices.structures import AmazonSaveDataConfig
+from aiohttp import ClientSession
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_CODE, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.helpers import aiohttp_client
@@ -79,7 +81,7 @@ def _error_key(err: Exception) -> str:
     for exc_type, key in _ERROR_KEYS:
         if isinstance(err, exc_type):
             return key
-    LOGGER.exception("Unexpected error during Amazon login", exc_info=err)
+    LOGGER.warning("Unexpected error during Amazon login")
     return "unknown"
 
 
@@ -94,6 +96,22 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         self._username: str | None = None
         self._api: AmazonEchoApi | None = None
         self._login: TwoStepLogin | OneShotLogin | None = None
+        self._session: ClientSession | None = None
+
+    async def _async_discard_login(self) -> None:
+        """Release the attempt and close only the flow-owned session."""
+        login, api, session = self._login, self._api, self._session
+        self._login = self._api = self._session = None
+        try:
+            if login is not None:
+                login.discard()
+        finally:
+            try:
+                if api is not None:
+                    api._session_state_data.clear_login_password()  # noqa: SLF001
+            finally:
+                if session is not None:
+                    await session.close()
 
     async def _async_start_login(self, username: str, password: str) -> None:
         """Create a fresh session and post the credentials.
@@ -101,15 +119,24 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         The session lives on the flow until the code step finishes: Amazon
         ties the code page to the cookies set by the password post.
         """
+        await self._async_discard_login()
         self._username = username
-        self._api = AmazonEchoApi(
-            aiohttp_client.async_create_clientsession(self.hass),
-            username,
-            password,
-            save_data=AmazonSaveDataConfig(path=Path(self.hass.config.path(DOMAIN))),
-        )
-        self._login = create_login(self._api)
-        await self._login.async_submit_credentials()
+        self._session = aiohttp_client.async_create_clientsession(self.hass)
+        try:
+            self._api = AmazonEchoApi(
+                self._session,
+                username,
+                password,
+                save_data=AmazonSaveDataConfig(
+                    path=Path(self.hass.config.path(DOMAIN))
+                ),
+            )
+            del password
+            self._login = create_login(self._api)
+            await self._login.async_submit_credentials()
+        except BaseException:
+            await self._async_discard_login()
+            raise
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -166,21 +193,42 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Step 2: the one-time code Amazon is now asking for."""
-        assert self._login is not None and self._api is not None
+        if self._login is None or self._api is None:
+            return self._async_back_to_credentials("invalid_auth")
+
         errors: dict[str, str] = {}
         if user_input is not None:
+            keep_challenge = False
             try:
-                login_data = await self._login.async_submit_otp(user_input[CONF_CODE])
-                endpoints = await AlexaSmartHomeClient(self._api).async_list_endpoints()
+                try:
+                    login_data = deepcopy(
+                        await self._login.async_submit_otp(user_input[CONF_CODE])
+                    )
+                except InvalidOtp:
+                    if not self._login.supported:
+                        return self._async_back_to_credentials("invalid_otp")
+                    keep_challenge = True
+                    errors["base"] = "invalid_otp"
+                else:
+                    if not isinstance(login_data, dict):
+                        raise CannotRetrieveData("Invalid Amazon login result")
+                    customer = login_data.get("customer_info")
+                    account = (
+                        customer.get("user_id") if isinstance(customer, dict) else None
+                    )
+                    if not isinstance(account, str) or not account.strip():
+                        raise CannotRetrieveData("Invalid Amazon account identifier")
+                    endpoints = await AlexaSmartHomeClient(
+                        self._api
+                    ).async_list_endpoints()
             except Exception as err:  # noqa: BLE001 - mapped to a form error
-                key = _error_key(err)
-                # In one-shot mode the password is only checked now; send the
-                # user back to the screen where it can be corrected.
-                if key == "invalid_auth" and isinstance(self._login, OneShotLogin):
-                    return self._async_back_to_credentials(key)
-                errors["base"] = key
+                return self._async_back_to_credentials(_error_key(err))
             else:
-                return await self._async_finish(login_data, endpoints)
+                if not keep_challenge:
+                    return await self._async_finish(login_data, endpoints)
+            finally:
+                if not keep_challenge:
+                    await self._async_discard_login()
 
         return self.async_show_form(
             step_id="otp",
