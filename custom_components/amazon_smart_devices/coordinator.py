@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.exceptions import (
+    AmazonError,
     CannotAuthenticate,
-    CannotConnect,
-    CannotRetrieveData,
 )
 from aioamazondevices.structures import AmazonSaveDataConfig
 from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_USERNAME
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
@@ -30,6 +30,7 @@ from .api import (
     endpoint_text,
     summarize_endpoints,
 )
+from .auth_data import snapshot_login_data
 from .const import CONF_LOGIN_DATA, DISCOVERY_INTERVAL, DOMAIN, LOGGER, SCAN_INTERVAL
 
 type SmartDevicesConfigEntry = ConfigEntry[SmartDevicesCoordinator]
@@ -52,21 +53,27 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         session: ClientSession,
     ) -> None:
         """Initialize the coordinator."""
+        self._session = session
+        self._input_data = deepcopy(dict(entry.data))
+        username = self._input_data.get(CONF_USERNAME)
+        if not isinstance(username, str) or not username.strip():
+            raise CannotAuthenticate("Invalid stored Amazon username")
+        stored = snapshot_login_data(
+            self._input_data.get(CONF_LOGIN_DATA), expected_account=entry.unique_id
+        )
+        api = AmazonEchoApi(
+            session,
+            username,
+            "",
+            login_data=stored,
+            save_data=AmazonSaveDataConfig(path=Path(hass.config.path(DOMAIN))),
+        )
         super().__init__(
             hass,
             LOGGER,
             config_entry=entry,
             name=entry.title,
             update_interval=SCAN_INTERVAL,
-        )
-        api = AmazonEchoApi(
-            session,
-            entry.data[CONF_USERNAME],
-            # The password is only used for interactive login; stored-data
-            # login uses the tokens in CONF_LOGIN_DATA, so we never persist it.
-            "",
-            login_data=entry.data[CONF_LOGIN_DATA],
-            save_data=AmazonSaveDataConfig(path=Path(hass.config.path(DOMAIN))),
         )
         self.client = AlexaSmartHomeClient(api)
         # endpoint id -> listEndpoints metadata (name, model, features ...)
@@ -76,40 +83,73 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.rich_state_supported = True
         self._last_discovery: datetime | None = None
 
+    async def async_close_session(self) -> None:
+        """Close this entry's dedicated HTTP session, not a shared HA session."""
+        self._input_data = {}
+        self._session.cookie_jar.clear()
+        self._session.detach()
+
+    def _persist_login_data(self, login_data: object) -> None:
+        """Persist a detached, account-bound snapshot without overwriting reauth."""
+        expected = snapshot_login_data(
+            self._input_data.get(CONF_LOGIN_DATA),
+            expected_account=self.config_entry.unique_id,
+        )["customer_info"]["user_id"]
+        snapshot = snapshot_login_data(login_data, expected_account=expected)
+        current = dict(self.config_entry.data)
+        if current != self._input_data:
+            raise UpdateFailed("Amazon entry changed during authentication")
+        updated = {**current, CONF_LOGIN_DATA: snapshot}
+        updated.pop(CONF_PASSWORD, None)
+        if updated != current:
+            self.hass.config_entries.async_update_entry(self.config_entry, data=updated)
+        self._input_data = {}
+
     async def _async_setup(self) -> None:
-        """Log in with stored tokens and discover devices (first refresh)."""
+        """Log in with stored tokens, persist refresh results and discover devices."""
         try:
-            await self.client.api.login.login_mode_stored_data()
-        except CannotAuthenticate as err:
+            login_data = await self.client.api.login.login_mode_stored_data()
+            self._persist_login_data(login_data)
+        except (CannotAuthenticate, KeyError, TypeError, ValueError):
+            auth_failed = True
+        except AmazonError:
+            auth_failed = False
+        else:
+            await self._async_discover()
+            return
+        if auth_failed:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
-            ) from err
-        except (CannotConnect, CannotRetrieveData) as err:
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                translation_placeholders={"error": repr(err)},
-            ) from err
-        await self._async_discover()
+            )
+        raise UpdateFailed(
+            translation_domain=DOMAIN,
+            translation_key="cannot_connect",
+            translation_placeholders={"error": "Amazon authentication request failed"},
+        )
 
     async def _async_discover(self) -> None:
         """(Re)read the endpoint list and register supported devices."""
         try:
             endpoints = await self.client.async_list_endpoints()
-        except CannotAuthenticate as err:
+        except CannotAuthenticate:
+            auth_failed = True
+        except (AmazonError, ValueError):
+            if self.devices:
+                LOGGER.warning("Device re-discovery failed")
+                return
+            auth_failed = False
+        else:
+            auth_failed = None
+        if auth_failed is True:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
-            ) from err
-        except (CannotConnect, CannotRetrieveData, ValueError) as err:
-            if self.devices:
-                # Keep the known list; the device set changes rarely.
-                LOGGER.warning("Device re-discovery failed: %r", err)
-                return
+            )
+        if auth_failed is False:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="cannot_connect",
-                translation_placeholders={"error": repr(err)},
-            ) from err
+                translation_placeholders={"error": "Amazon device discovery failed"},
+            )
 
         self.endpoint_summary = summarize_endpoints(endpoints)
         devices: dict[str, dict[str, Any]] = {}
@@ -175,16 +215,19 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self.rich_state_supported = False
             return data
 
-        except CannotAuthenticate as err:
+        except CannotAuthenticate:
+            auth_failed = True
+        except (AmazonError, ValueError):
+            auth_failed = False
+        if auth_failed:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
-            ) from err
-        except (CannotConnect, CannotRetrieveData, ValueError) as err:
-            raise UpdateFailed(
-                translation_domain=DOMAIN,
-                translation_key="cannot_retrieve_data",
-                translation_placeholders={"error": repr(err)},
-            ) from err
+            )
+        raise UpdateFailed(
+            translation_domain=DOMAIN,
+            translation_key="cannot_retrieve_data",
+            translation_placeholders={"error": "Amazon state request failed"},
+        )
 
     def ids_of(self, kind: DeviceKind) -> list[str]:
         """Return endpoint ids of one device type."""

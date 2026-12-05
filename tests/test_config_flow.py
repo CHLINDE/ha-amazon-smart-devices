@@ -124,6 +124,8 @@ async def test_credentials_errors_stay_on_first_screen(
         result["flow_id"], CREDENTIALS
     )
     assert result["step_id"] == "otp"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def test_wrong_code_retry(
@@ -357,13 +359,52 @@ async def test_owned_login_session_lifetime(
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], CREDENTIALS
         )
-        session.close.assert_not_awaited()
+        session.detach.assert_not_called()
         result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
         if retry:
             assert result["step_id"] == "otp"
-            session.close.assert_not_awaited()
+            session.detach.assert_not_called()
             result = await hass.config_entries.flow.async_configure(
                 result["flow_id"], CODE
             )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    session.close.assert_awaited_once()
+    session.detach.assert_called_once()
+    session.cookie_jar.clear.assert_called_once()
+    session.close.assert_not_awaited()
+
+
+async def test_abandoned_challenge_expires(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """Expiration releases the password reference and closes the flow session."""
+    session = MagicMock()
+    session.close = AsyncMock()
+    with (
+        patch(
+            "custom_components.amazon_smart_devices.config_flow.aiohttp_client.async_create_clientsession",
+            return_value=session,
+        ),
+        patch(
+            "custom_components.amazon_smart_devices.config_flow.async_call_later",
+        ) as schedule,
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], CREDENTIALS
+        )
+        assert result["step_id"] == "otp"
+        schedule.assert_called_once()
+        assert schedule.call_args.args[1].total_seconds() == 300
+        callback = schedule.call_args.args[2]
+        await callback(None)
+        mock_login.discard.assert_called_once()
+        mock_echo_api._session_state_data.clear_login_password.assert_called_once()
+        session.detach.assert_called_once()
+        session.cookie_jar.clear.assert_called_once()
+        session.close.assert_not_awaited()
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+        assert result["step_id"] == "user"
+        mock_login.async_submit_otp.assert_not_awaited()

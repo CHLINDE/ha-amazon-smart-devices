@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from aioamazondevices.exceptions import AmazonError
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import aiohttp_client, device_registry as dr
 
 from .const import DOMAIN
@@ -20,19 +22,39 @@ async def async_setup_entry(
     # A dedicated session: aioamazondevices keeps Amazon cookies in the
     # session's cookie jar, which must not be shared with other integrations.
     session = aiohttp_client.async_create_clientsession(hass)
-    coordinator = SmartDevicesCoordinator(hass, entry, session)
-    await coordinator.async_config_entry_first_refresh()
-
-    entry.runtime_data = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    return True
+    setup_complete = False
+    coordinator = None
+    try:
+        try:
+            coordinator = SmartDevicesCoordinator(hass, entry, session)
+        except (AmazonError, KeyError, TypeError, ValueError):
+            coordinator = None
+        if coordinator is None:
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="invalid_auth"
+            )
+        await coordinator.async_config_entry_first_refresh()
+        entry.runtime_data = coordinator
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        setup_complete = True
+        return True
+    finally:
+        if not setup_complete:
+            if coordinator is not None:
+                await coordinator.async_close_session()
+            else:
+                session.cookie_jar.clear()
+                session.detach()
 
 
 async def async_unload_entry(
     hass: HomeAssistant, entry: SmartDevicesConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded and (coordinator := getattr(entry, "runtime_data", None)) is not None:
+        await coordinator.async_close_session()
+    return unloaded
 
 
 async def async_remove_config_entry_device(

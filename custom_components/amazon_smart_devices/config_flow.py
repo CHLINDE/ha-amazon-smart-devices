@@ -14,8 +14,8 @@ registration, split in two by ``login.py``. See README "Authentication".
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from aiohttp import ClientSession
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_CODE, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.helpers import aiohttp_client
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
@@ -38,6 +39,7 @@ from homeassistant.helpers.selector import (
 import voluptuous as vol
 
 from .api import AlexaSmartHomeClient, device_kind, summarize_endpoints
+from .auth_data import snapshot_login_data
 from .const import CONF_LOGIN_DATA, DOMAIN, LOGGER
 from .login import (
     CaptchaRequired,
@@ -97,9 +99,31 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         self._api: AmazonEchoApi | None = None
         self._login: TwoStepLogin | OneShotLogin | None = None
         self._session: ClientSession | None = None
+        self._cancel_expiry: Callable[[], None] | None = None
+        self._expiry_marker: object | None = None
+
+    def _cancel_login_expiry(self) -> None:
+        self._expiry_marker = None
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+
+    def _schedule_login_expiry(self) -> None:
+        # Bound idle credentials/challenge lifetime, including abandoned flows.
+        self._cancel_login_expiry()
+        marker = object()
+        self._expiry_marker = marker
+
+        async def expire(_now: datetime) -> None:
+            if self._expiry_marker is marker:
+                self._cancel_expiry = None
+                await self._async_discard_login()
+
+        self._cancel_expiry = async_call_later(self.hass, timedelta(minutes=5), expire)
 
     async def _async_discard_login(self) -> None:
         """Release the attempt and close only the flow-owned session."""
+        self._cancel_login_expiry()
         login, api, session = self._login, self._api, self._session
         self._login = self._api = self._session = None
         try:
@@ -111,7 +135,8 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
                     api._session_state_data.clear_login_password()  # noqa: SLF001
             finally:
                 if session is not None:
-                    await session.close()
+                    session.cookie_jar.clear()
+                    session.detach()
 
     async def _async_start_login(self, username: str, password: str) -> None:
         """Create a fresh session and post the credentials.
@@ -121,7 +146,9 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         await self._async_discard_login()
         self._username = username
-        self._session = aiohttp_client.async_create_clientsession(self.hass)
+        self._session = aiohttp_client.async_create_clientsession(
+            self.hass, auto_cleanup=False
+        )
         try:
             self._api = AmazonEchoApi(
                 self._session,
@@ -134,6 +161,7 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
             del password
             self._login = create_login(self._api)
             await self._login.async_submit_credentials()
+            self._schedule_login_expiry()
         except BaseException:
             await self._async_discard_login()
             raise
@@ -198,26 +226,20 @@ class AmazonSmartDevicesConfigFlow(ConfigFlow, domain=DOMAIN):
 
         errors: dict[str, str] = {}
         if user_input is not None:
+            self._cancel_login_expiry()
             keep_challenge = False
             try:
                 try:
-                    login_data = deepcopy(
+                    login_data = snapshot_login_data(
                         await self._login.async_submit_otp(user_input[CONF_CODE])
                     )
                 except InvalidOtp:
                     if not self._login.supported:
                         return self._async_back_to_credentials("invalid_otp")
+                    self._schedule_login_expiry()
                     keep_challenge = True
                     errors["base"] = "invalid_otp"
                 else:
-                    if not isinstance(login_data, dict):
-                        raise CannotRetrieveData("Invalid Amazon login result")
-                    customer = login_data.get("customer_info")
-                    account = (
-                        customer.get("user_id") if isinstance(customer, dict) else None
-                    )
-                    if not isinstance(account, str) or not account.strip():
-                        raise CannotRetrieveData("Invalid Amazon account identifier")
                     endpoints = await AlexaSmartHomeClient(
                         self._api
                     ).async_list_endpoints()
