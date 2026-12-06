@@ -11,11 +11,11 @@ from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 
-LIBRARY_VERSION = "18.0.4"
-LIBRARY_COMMIT = "21e4648b77d7ec640e465e824ef6bf629eeb7740"
+LIBRARY_VERSION = "18.0.4+chlinde.beta2"
+LIBRARY_COMMIT = "369b1d855fe27f8f40bca72d7aecb5d1ec0704b0"
 SOURCE_HASHES = {
-    "__init__.py": "831f2b8a13eb5e9a735f0c011618ea579fbc0248dc8519f646cc3bd30f4b5a8e",
-    "api.py": "fd005bc9777780f1c6f3f689fa39adba63bcc6653177b46bd95b1f2c95d65b5e",
+    "__init__.py": "17f743177b9e34a6fc1e534b02d24e1795ed7b81cbb72100a5718b117d550c28",
+    "api.py": "9b215961b279cf1da10cd57e34972b3544e6cb797167b91f176268679fc813cf",
     "capabilities.py": "569f383aca0f863e051d0209da136f3828ce6fef18c0742847ab3ab419a53902",
     "const/__init__.py": "ab27153bffbe6717d8a33f518a62e00baa346daaf6c0100cfb70e589cde849cc",
     "const/devices.py": "ea0d2f4bdd789d401a8e143eb3b8448de4be44c5fa3f2d4b65c7638cd84e1117",

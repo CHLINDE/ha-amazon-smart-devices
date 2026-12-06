@@ -3,4 +3,4 @@ homeassistant==2026.12.0
 pytest-homeassistant==2026.12.0
 pytest==9.2.0
 ruff==0.17.6
-aioamazondevices==18.0.4
+aioamazondevices==18.0.4+chlinde.beta2

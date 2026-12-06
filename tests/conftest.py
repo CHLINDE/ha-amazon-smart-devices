@@ -56,6 +56,10 @@ def mock_echo_api() -> Generator[MagicMock]:
     api.login.login_mode_stored_data = AsyncMock(return_value=LOGIN_DATA)
     with (
         patch(
+            "custom_components.amazon_smart_devices.push.PushUpdates.async_start",
+            AsyncMock(),
+        ),
+        patch(
             "custom_components.amazon_smart_devices.config_flow.AmazonEchoApi",
             return_value=api,
         ),

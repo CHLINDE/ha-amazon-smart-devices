@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from .api import (
 )
 from .auth_data import snapshot_login_data
 from .const import CONF_LOGIN_DATA, DISCOVERY_INTERVAL, DOMAIN, LOGGER, SCAN_INTERVAL
+from .push import PushUpdates
 
 type SmartDevicesConfigEntry = ConfigEntry[SmartDevicesCoordinator]
 
@@ -72,7 +74,7 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             hass,
             LOGGER,
             config_entry=entry,
-            name=entry.title,
+            name="Amazon Smart Devices",
             update_interval=SCAN_INTERVAL,
         )
         self.client = AlexaSmartHomeClient(api)
@@ -82,12 +84,53 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.endpoint_summary: dict[str, int] = {}
         self.rich_state_supported = True
         self._last_discovery: datetime | None = None
+        self._push: PushUpdates | None = None
+        self._push_entry_data: Mapping[str, Any] | None = None
+
+    async def async_start_push(self) -> None:
+        """Enable optional push after the first successful state refresh."""
+        if self._push is not None:
+            return
+        self._push_entry_data = self.config_entry.data
+        self._push = PushUpdates(
+            self.hass, self.client.api, self._accept_push, self.async_request_refresh
+        )
+        await self._push.async_start()
+
+    def _accept_push(self, endpoint_id: str | None) -> bool:
+        """Accept only known endpoints; persist refreshed tokens on connection."""
+        if self._push_entry_data != self.config_entry.data:
+            return False  # a newer config entry must not be overwritten
+        if endpoint_id is not None:
+            return endpoint_id in self.devices
+        try:
+            snapshot = snapshot_login_data(
+                self.client.api.login_data_snapshot(),
+                expected_account=self.config_entry.unique_id,
+            )
+            updated = {**self.config_entry.data, CONF_LOGIN_DATA: snapshot}
+            updated.pop(CONF_PASSWORD, None)
+            if updated != self.config_entry.data:
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry, data=updated
+                )
+            self._push_entry_data = self.config_entry.data
+        except (AmazonError, KeyError, TypeError, ValueError):
+            LOGGER.warning("Amazon push token snapshot rejected")
+            return False
+        return True
 
     async def async_close_session(self) -> None:
         """Close this entry's dedicated HTTP session, not a shared HA session."""
-        self._input_data = {}
-        self._session.cookie_jar.clear()
-        self._session.detach()
+        try:
+            if self._push is not None:
+                await self._push.async_stop()
+        finally:
+            self._push = None
+            self._push_entry_data = None
+            self._input_data = {}
+            self._session.cookie_jar.clear()
+            self._session.detach()
 
     def _persist_login_data(self, login_data: object) -> None:
         """Persist a detached, account-bound snapshot without overwriting reauth."""

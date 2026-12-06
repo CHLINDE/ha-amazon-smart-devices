@@ -229,7 +229,7 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         return reading[1] if reading else None
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Expose the reported setpoint scale, or a display-only default."""
         return SCALE_TO_UNIT[self._reported_scale() or "FAHRENHEIT"]
 
@@ -239,13 +239,13 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         return _convert(*point, self._reported_scale() or "FAHRENHEIT")
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the measured temperature."""
         reading = current_temperature(self.endpoint_state)
         return self._display_temperature(reading)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the target setpoint (none in Auto, which has a low and a high)."""
         if self.hvac_mode is HVACMode.HEAT_COOL:
             return None
@@ -253,13 +253,13 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
         return self._display_temperature(setpoint)
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         """Return the Auto-mode heat setpoint."""
         points = auto_setpoints(self.endpoint_state)
         return self._display_temperature(points[0] if points else None)
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         """Return the Auto-mode cool setpoint."""
         points = auto_setpoints(self.endpoint_state)
         return self._display_temperature(points[1] if points else None)

@@ -41,12 +41,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ vars.HARDENED_LIBRARY_REPOSITORY }}
-          ref: 21e4648b77d7ec640e465e824ef6bf629eeb7740
+          ref: 369b1d855fe27f8f40bca72d7aecb5d1ec0704b0
           path: .reviewed-library
           persist-credentials: false
       - name: Verify and install reviewed library
         run: |
-          test "$(git -C .reviewed-library rev-parse HEAD)" = 21e4648b77d7ec640e465e824ef6bf629eeb7740
+          test "$(git -C .reviewed-library rev-parse HEAD)" = 369b1d855fe27f8f40bca72d7aecb5d1ec0704b0
           python -c "import runpy; from pathlib import Path; m = runpy.run_path('custom_components/amazon_smart_devices/library_identity.py'); assert m['library_matches'](Path('.reviewed-library/src/aioamazondevices'))"
           python -m pip install -r requirements_test.txt ./.reviewed-library
           python -m pip check

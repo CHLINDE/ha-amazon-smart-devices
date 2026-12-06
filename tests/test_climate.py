@@ -314,9 +314,9 @@ async def test_mixed_temperature_scales_and_limits(
     await _setup(hass, config_entry)
     entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
     entity.hass = hass
-    assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
-    assert entity.current_temperature == 68
-    assert entity.target_temperature == 68
+    assert entity.native_temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert entity.native_current_temperature == 68
+    assert entity.native_target_temperature == 68
     assert entity.min_temp == 41
     assert entity.max_temp == 86
     with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
@@ -446,7 +446,7 @@ async def test_remembered_setpoint_survives_scale_change(
         "setTargetSetpoint",
         {"targetSetpoint": {"value": 20.0, "scale": "CELSIUS"}},
     )
-    assert entity.target_temperature == 20.0
+    assert entity.native_target_temperature == 20.0
 
 
 @pytest.mark.parametrize("error_type", [ValueError, RuntimeError])

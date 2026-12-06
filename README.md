@@ -23,15 +23,16 @@ entities.
   integration (the [`aioamazondevices`](https://pypi.org/project/aioamazondevices/)
   library) and talks to Alexa's Smart Home GraphQL API, the one the Alexa web
   app uses.
-- There is no push from Amazon, so state is **polled** (`cloud_polling`).
-  Changes made in the Alexa app can take a little while to show up in HA, and
-  commands go through Amazon's cloud, so expect a second or two of delay.
+- Beta 2 experimentally uses HTTP/2 push invalidations to trigger validated
+  cloud state refreshes. The 60-second polling fallback remains enabled.
+  Updates may still lag because of Amazon caching or request coalescing.
 - Commands update HA immediately and are corrected by the next poll.
 
 ## Install
 
 **Development security branch: not ready for HACS or production installation.**
-The reviewed library has the same version as the public 18.0.4 distribution.
+The reviewed beta library has the distinct local version `18.0.4+chlinde.beta2`.
+Use the matching GitHub wheel and integration release ZIP for isolated testing.
 The integration refuses to authenticate unless the reviewed source matches.
 Do not replace Home Assistant's shared library in a production installation.
 
@@ -66,7 +67,7 @@ Do not replace Home Assistant's shared library in a production installation.
 
 ```
 # Separate development environment only. The adjacent library checkout must
-# be at commit 21e4648b77d7ec640e465e824ef6bf629eeb7740.
+# be at commit 369b1d855fe27f8f40bca72d7aecb5d1ec0704b0.
 uv venv --python 3.14.10
 uv pip install --python .venv/bin/python -r requirements_test.txt ../aioamazondevices
 uv pip check --python .venv/bin/python
