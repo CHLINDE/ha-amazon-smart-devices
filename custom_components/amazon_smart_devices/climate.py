@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, TypeGuard
 
 from homeassistant.components.climate import (
     ATTR_TARGET_TEMP_HIGH,
@@ -314,7 +314,7 @@ class AmazonThermostat(AmazonSmartDeviceEntity, ClimateEntity, RestoreEntity):
             return None
         return low, high
 
-    def _valid_setpoint(self, value: Any, kind: str) -> bool:
+    def _valid_setpoint(self, value: object, kind: str) -> TypeGuard[int | float]:
         number = _finite(value)
         if number is None or self._reported_scale() is None:
             return False

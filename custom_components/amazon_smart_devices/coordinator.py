@@ -172,6 +172,7 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_discover(self) -> None:
         """(Re)read the endpoint list and register supported devices."""
+        auth_failed: bool | None
         try:
             endpoints = await self.client.async_list_endpoints()
         except CannotAuthenticate:

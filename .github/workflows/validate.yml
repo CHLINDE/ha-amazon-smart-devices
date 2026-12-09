@@ -52,5 +52,7 @@ jobs:
           python -m pip check
           python -c "import homeassistant; from custom_components.amazon_smart_devices.library_identity import require_reviewed_library; require_reviewed_library()"
       - run: ruff check custom_components tests scripts && ruff format --check custom_components tests scripts
+      - name: Strict type checking
+        run: python -m mypy --config-file pyproject.toml --no-incremental
       - run: python -m pytest -q --disable-socket --allow-unix-socket
       - run: python scripts/discover.py --help

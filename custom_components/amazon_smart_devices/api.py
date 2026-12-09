@@ -594,7 +594,7 @@ def _with_property(
             value_key is not None and value_key in prop
         )
 
-    previous = []
+    previous: list[dict[str, Any]] = []
     for feature in matching:
         properties = _objects(feature.get("properties"))
         previous.extend(prop for prop in properties if matches_property(prop))

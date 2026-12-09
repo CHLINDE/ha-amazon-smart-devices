@@ -36,7 +36,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
-import voluptuous as vol
+import probatio
 
 from .api import AlexaSmartHomeClient, device_kind, summarize_endpoints
 from .auth_data import snapshot_login_data
@@ -60,11 +60,14 @@ _PASSWORD = TextSelector(
 )
 _OTP = TextSelector(TextSelectorConfig(autocomplete="one-time-code"))
 
-STEP_USER_SCHEMA = vol.Schema(
-    {vol.Required(CONF_USERNAME): _EMAIL, vol.Required(CONF_PASSWORD): _PASSWORD}
+STEP_USER_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_USERNAME): _EMAIL,
+        probatio.Required(CONF_PASSWORD): _PASSWORD,
+    }
 )
-STEP_REAUTH_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): _PASSWORD})
-STEP_OTP_SCHEMA = vol.Schema({vol.Required(CONF_CODE): _OTP})
+STEP_REAUTH_SCHEMA = probatio.Schema({probatio.Required(CONF_PASSWORD): _PASSWORD})
+STEP_OTP_SCHEMA = probatio.Schema({probatio.Required(CONF_CODE): _OTP})
 
 
 # Most specific first: the login errors all subclass CannotAuthenticate.
