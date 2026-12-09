@@ -17,7 +17,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import (
     ExtraStoredData,
@@ -129,10 +129,8 @@ def _range_scale(state: dict[str, Any] | None, kind: str) -> str | None:
 
 
 def _invalid_command() -> HomeAssistantError:
-    return HomeAssistantError(
-        translation_domain=DOMAIN,
-        translation_key="action_failed",
-        translation_placeholders={"error": "Invalid or unsupported thermostat command"},
+    return ServiceValidationError(
+        translation_domain=DOMAIN, translation_key="invalid_thermostat_command"
     )
 
 

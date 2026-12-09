@@ -47,6 +47,10 @@ SOURCE_HASHES = {
 }
 
 
+class ReviewedLibraryError(RuntimeError):
+    """The installed library does not match the reviewed build."""
+
+
 def library_matches(root: Path) -> bool:
     """Check every Python source against the reviewed normalized digest."""
     try:
@@ -73,6 +77,6 @@ def require_reviewed_library() -> None:
             return
     except (ImportError, OSError, TypeError, ValueError):
         pass
-    raise RuntimeError(
+    raise ReviewedLibraryError(
         "Reviewed aioamazondevices build required; see development instructions"
     )

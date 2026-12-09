@@ -1,0 +1,93 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Bei Amazon anmelden",
+        "description": "Verwende das Amazon-Konto, bei dem deine Geräte in der Alexa-App registriert sind. Dein Passwort wird nur zur Anmeldung verwendet und nicht gespeichert.",
+        "data": {
+          "username": "E-Mail-Adresse",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "username": "Die E-Mail-Adresse deines Amazon-Kontos.",
+          "password": "Das Passwort deines Amazon-Kontos. Es wird nur zur Anmeldung verwendet und nicht im Konfigurationseintrag gespeichert."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Erneut bei Amazon anmelden",
+        "description": "Amazon hat die gespeicherte Anmeldung für {username} abgelehnt. Gib dein Passwort ein. Anschließend wirst du nach einem Einmalcode gefragt.",
+        "data": {
+          "password": "Passwort"
+        },
+        "data_description": {
+          "password": "Das Passwort deines Amazon-Kontos. Es wird nur zur Anmeldung verwendet und nicht im Konfigurationseintrag gespeichert."
+        }
+      },
+      "otp": {
+        "title": "Einmalcode eingeben",
+        "description": "Amazon fordert für {username} einen Einmalcode an. Gib den sechsstelligen Code aus deiner Authenticator-App oder den von Amazon gesendeten Code ein.",
+        "data": {
+          "code": "Einmalcode"
+        },
+        "data_description": {
+          "code": "Falls der Code abgelehnt wird, warte auf den nächsten Code und gib diesen ein."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung fehlgeschlagen",
+      "invalid_auth": "Amazon hat die E-Mail-Adresse oder das Passwort abgelehnt.",
+      "invalid_otp": "Amazon hat den Code abgelehnt. Gib den nächsten Code deiner Authenticator-App ein.",
+      "captcha_required": "Amazon fordert ein Captcha an, das Home Assistant nicht anzeigen kann. Melde dich einmal im Browser im selben Netzwerk bei Amazon an, warte einige Minuten und versuche es erneut.",
+      "otp_page_missing": "Amazon hat das Passwort akzeptiert, aber keinen Einmalcode angefordert. Aktiviere die Zwei-Schritt-Verifizierung unter Anmeldung und Sicherheit in deinem Amazon-Konto. Bestätigungsanfragen auf dem Smartphone werden nicht unterstützt.",
+      "cannot_retrieve_data": "Die Anmeldung war erfolgreich, aber Amazon hat keine Gerätedaten geliefert. Versuche es in einer Minute erneut.",
+      "unknown": "Unerwarteter Fehler",
+      "library_mismatch": "Die installierte Amazon-Bibliothek entspricht nicht der geprüften Version. Installiere vor der Anmeldung die zueinander passenden Integrations- und Bibliotheksversionen."
+    },
+    "abort": {
+      "already_configured": "Das Konto ist bereits eingerichtet.",
+      "reauth_successful": "Die erneute Anmeldung war erfolgreich.",
+      "wrong_account": "Du hast dich mit einem anderen Amazon-Konto angemeldet als bei der ursprünglichen Einrichtung.",
+      "no_supported_devices": "Die Anmeldung war erfolgreich, aber dieses Alexa-Konto enthält kein unterstütztes Gerät (Amazon Smart Thermostat oder Amazon Smart Plug). Gefundene Geräte nach Kategorie: {summary}. Prüfe die Einrichtung in der Alexa-App. Führe anschließend scripts/discover.py aus und erstelle einen Fehlerbericht mit dessen Ausgabe."
+    }
+  },
+  "exceptions": {
+    "invalid_auth": {
+      "message": "Amazon hat die gespeicherte Anmeldung abgelehnt. Eine erneute Anmeldung ist erforderlich."
+    },
+    "cannot_connect": {
+      "message": "Amazon ist nicht erreichbar: {error}"
+    },
+    "cannot_retrieve_data": {
+      "message": "Amazon hat keine Gerätedaten geliefert: {error}"
+    },
+    "action_failed": {
+      "message": "Amazon hat den Befehl nicht angenommen: {error}"
+    },
+    "library_mismatch": {
+      "message": "Die installierte Amazon-Bibliothek entspricht nicht der geprüften Version. Installiere die zueinander passenden Integrations- und Bibliotheksversionen."
+    },
+    "entry_changed": {
+      "message": "Die Amazon-Konfiguration wurde während der Anmeldung geändert. Lade die Integration neu und versuche es erneut."
+    },
+    "invalid_thermostat_command": {
+      "message": "Der Thermostatbefehl ist ungültig oder wird vom Gerät nicht unterstützt."
+    }
+  },
+  "entity": {
+    "climate": {
+      "thermostat": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "circulate": "Umluft"
+            }
+          }
+        },
+        "state": {
+          "heat_cool": "Automatik"
+        }
+      }
+    }
+  }
+}

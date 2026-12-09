@@ -143,7 +143,9 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         snapshot = snapshot_login_data(login_data, expected_account=expected)
         current = dict(self.config_entry.data)
         if current != self._input_data:
-            raise UpdateFailed("Amazon entry changed during authentication")
+            raise UpdateFailed(
+                translation_domain=DOMAIN, translation_key="entry_changed"
+            )
         updated = {**current, CONF_LOGIN_DATA: snapshot}
         updated.pop(CONF_PASSWORD, None)
         if updated != current:

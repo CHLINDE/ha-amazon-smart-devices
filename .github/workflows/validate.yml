@@ -54,5 +54,8 @@ jobs:
       - run: ruff check custom_components tests scripts && ruff format --check custom_components tests scripts
       - name: Strict type checking
         run: python -m mypy --config-file pyproject.toml --no-incremental
-      - run: python -m pytest -q --disable-socket --allow-unix-socket
+      - name: Regression tests and coverage
+        run: |
+          python -m coverage run --branch --source=custom_components/amazon_smart_devices -m pytest -q --disable-socket --allow-unix-socket
+          python -m coverage report --show-missing --precision=2 --fail-under=100
       - run: python scripts/discover.py --help

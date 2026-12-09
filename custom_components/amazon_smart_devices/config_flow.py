@@ -41,7 +41,7 @@ import probatio
 from .api import AlexaSmartHomeClient, device_kind, summarize_endpoints
 from .auth_data import snapshot_login_data
 from .const import CONF_LOGIN_DATA, DOMAIN, LOGGER
-from .library_identity import require_reviewed_library
+from .library_identity import ReviewedLibraryError, require_reviewed_library
 from .login import (
     CaptchaRequired,
     InvalidCredentials,
@@ -72,6 +72,7 @@ STEP_OTP_SCHEMA = probatio.Schema({probatio.Required(CONF_CODE): _OTP})
 
 # Most specific first: the login errors all subclass CannotAuthenticate.
 _ERROR_KEYS: tuple[tuple[type[Exception] | tuple[type[Exception], ...], str], ...] = (
+    (ReviewedLibraryError, "library_mismatch"),
     (InvalidOtp, "invalid_otp"),
     (InvalidCredentials, "invalid_auth"),
     (CaptchaRequired, "captcha_required"),

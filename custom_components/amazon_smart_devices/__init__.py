@@ -5,12 +5,12 @@ from __future__ import annotations
 from aioamazondevices.exceptions import AmazonError
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers import aiohttp_client, device_registry as dr
 
 from .const import DOMAIN
 from .coordinator import SmartDevicesConfigEntry, SmartDevicesCoordinator
-from .library_identity import require_reviewed_library
+from .library_identity import ReviewedLibraryError, require_reviewed_library
 
 # Amazon Smart Plug -> switch, Amazon Smart Thermostat -> climate.
 PLATFORMS: list[Platform] = [Platform.CLIMATE, Platform.SWITCH]
@@ -22,7 +22,12 @@ async def async_setup_entry(
     """Set up Amazon Smart Devices from a config entry."""
     # A dedicated session: aioamazondevices keeps Amazon cookies in the
     # session's cookie jar, which must not be shared with other integrations.
-    await hass.async_add_executor_job(require_reviewed_library)
+    try:
+        await hass.async_add_executor_job(require_reviewed_library)
+    except ReviewedLibraryError:
+        raise ConfigEntryError(
+            translation_domain=DOMAIN, translation_key="library_mismatch"
+        ) from None
     session = aiohttp_client.async_create_clientsession(hass)
     setup_complete = False
     coordinator = None
