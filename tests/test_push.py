@@ -256,3 +256,40 @@ async def test_qs01c_cleanup_errors_are_sanitized(
     assert "SYNTHETIC_CLOSE_SECRET" not in caplog.text
     await push.async_stop()
     client.aclose.assert_awaited_once()
+
+
+async def test_qs05b_push_refresh_logs_state_transitions(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only log callback failures and recoveries once per sequence."""
+    caplog.set_level(20)
+    marker = "SYNTHETIC_PUSH_REFRESH_SECRET"
+    refresh = AsyncMock()
+    push = PushUpdates(hass, MagicMock(), lambda _: True, refresh)
+    failures = iter((True, True, False, False, True, False))
+    seen: list[bool] = []
+
+    async def refresh_once() -> None:
+        failed = next(failures)
+        seen.append(failed)
+        if len(seen) == 6:
+            push._active = False
+        else:
+            await push.async_event("known")
+        if failed:
+            raise RuntimeError(marker)
+
+    refresh.side_effect = refresh_once
+    push._active = True
+    await push.async_event("known")
+    with patch(
+        "custom_components.amazon_smart_devices.push.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        await push._async_worker()
+    assert seen == [True, True, False, False, True, False]
+    assert refresh.await_count == 6
+    assert caplog.text.count("Amazon push refresh failed; polling remains active") == 2
+    assert caplog.text.count("Amazon push refresh request recovered") == 2
+    assert marker not in caplog.text
+    assert not push._active

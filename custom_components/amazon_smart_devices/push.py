@@ -74,6 +74,7 @@ class PushUpdates:
             self._pending.set()
 
     async def _async_worker(self) -> None:
+        refresh_failed = False
         while self._active:
             await self._pending.wait()
             # Coalesce a burst and allow the cloud state cache to settle.
@@ -83,7 +84,13 @@ class PushUpdates:
                 LOGGER.debug("Amazon push refresh requested")
                 await self._refresh()
             except Exception:  # noqa: BLE001 - never expose raw remote errors
-                LOGGER.warning("Amazon push refresh failed; polling remains active")
+                if not refresh_failed:
+                    LOGGER.warning("Amazon push refresh failed; polling remains active")
+                    refresh_failed = True
+            else:
+                if refresh_failed:
+                    LOGGER.info("Amazon push refresh request recovered")
+                    refresh_failed = False
             # Bound push-triggered calls, even if Amazon floods the stream.
             await asyncio.sleep(4)
 

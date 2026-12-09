@@ -631,3 +631,110 @@ async def test_qs01e_diagnostics_without_library_metadata(
         config_entry.runtime_data.client.async_get_phoenix.assert_not_awaited()
     finally:
         assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_qs05b_rediscovery_logs_state_transitions(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Repeated discovery errors keep cached devices and warn once per outage."""
+    caplog.set_level(20)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    devices = deepcopy(coordinator.devices)
+    discovered = mock_client.list.return_value
+    marker = "SYNTHETIC_DISCOVERY_SECRET"
+    caplog.clear()
+    try:
+        for count in (1, 2):
+            last_discovery = coordinator._last_discovery
+            mock_client.list.side_effect = CannotConnect(marker)
+            for _ in range(3):
+                await coordinator._async_discover()
+                assert coordinator.devices == devices
+                assert coordinator._last_discovery == last_discovery
+            assert caplog.text.count("Device re-discovery failed") == count
+            mock_client.list.side_effect = None
+            mock_client.list.return_value = discovered
+            await coordinator._async_discover()
+            await coordinator._async_discover()
+            assert coordinator.devices == devices
+            assert caplog.text.count("Device re-discovery recovered") == count
+        assert marker not in caplog.text
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_qs05b_empty_discovery_logs_state_transitions(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty account is reported once until supported devices return."""
+    caplog.set_level(20)
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    discovered = mock_client.list.return_value
+    caplog.clear()
+    try:
+        for count in (1, 2):
+            mock_client.list.return_value = []
+            await coordinator._async_discover()
+            await coordinator._async_discover()
+            assert not coordinator.devices
+            assert not coordinator.kinds
+            assert caplog.text.count("No supported device among") == count
+            mock_client.list.return_value = discovered
+            await coordinator._async_discover()
+            await coordinator._async_discover()
+            assert coordinator.devices
+            assert caplog.text.count("Supported Alexa devices found again") == count
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_qs05b_schema_fallback_warns_only_after_success(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    states: dict,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed fallback never logs a successful downgrade or persists it."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    caplog.clear()
+    marker = "SYNTHETIC_FALLBACK_SECRET"
+    warning = "Rich state schema incompatible; using the minimal query"
+    try:
+        for _ in range(2):
+            mock_client.get.side_effect = [
+                AlexaGraphQLError([{"message": "Unknown type Setpoint"}]),
+                CannotConnect(marker),
+            ]
+            with pytest.raises(UpdateFailed):
+                await coordinator._async_update_data()
+            assert coordinator.rich_state_supported is True
+        assert warning not in caplog.text
+        mock_client.get.side_effect = [
+            AlexaGraphQLError([{"message": "Unknown type Setpoint"}]),
+            states,
+        ]
+        assert await coordinator._async_update_data() == states
+        assert coordinator.rich_state_supported is False
+        mock_client.get.side_effect = None
+        mock_client.get.return_value = states
+        assert await coordinator._async_update_data() == states
+        assert caplog.text.count(warning) == 1
+        assert marker not in caplog.text
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)

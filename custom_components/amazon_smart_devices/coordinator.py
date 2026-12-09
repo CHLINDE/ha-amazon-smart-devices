@@ -84,6 +84,8 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.endpoint_summary: dict[str, int] = {}
         self.rich_state_supported = True
         self._last_discovery: datetime | None = None
+        self._rediscovery_failed = False
+        self._no_supported_devices = False
         self._push: PushUpdates | None = None
         self._push_entry_data: Mapping[str, Any] | None = None
 
@@ -179,7 +181,9 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             auth_failed = True
         except (AmazonError, ValueError):
             if self.devices:
-                LOGGER.warning("Device re-discovery failed")
+                if not self._rediscovery_failed:
+                    LOGGER.warning("Device re-discovery failed")
+                    self._rediscovery_failed = True
                 return
             auth_failed = False
         else:
@@ -205,13 +209,25 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 kinds[endpoint_id] = kind
         self.devices, self.kinds = devices, kinds
         self._last_discovery = dt_util.utcnow()
-        if not self.devices:
-            LOGGER.warning(
-                "No supported device among %d Alexa endpoints (categories: %s)",
-                len(endpoints),
-                self.endpoint_summary,
-            )
         self._register_devices()
+        self._log_discovery_result(len(endpoints))
+
+    def _log_discovery_result(self, endpoint_count: int) -> None:
+        """Log discovery transitions without repeating unchanged conditions."""
+        if self._rediscovery_failed:
+            LOGGER.info("Device re-discovery recovered")
+            self._rediscovery_failed = False
+        if not self.devices:
+            if not self._no_supported_devices:
+                LOGGER.warning(
+                    "No supported device among %d Alexa endpoints (categories: %s)",
+                    endpoint_count,
+                    self.endpoint_summary,
+                )
+                self._no_supported_devices = True
+        elif self._no_supported_devices:
+            LOGGER.info("Supported Alexa devices found again")
+            self._no_supported_devices = False
 
     def _register_devices(self) -> None:
         """Create/refresh a device registry entry per supported device.
@@ -252,10 +268,11 @@ class SmartDevicesCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 if not self.rich_state_supported or not err.schema_incompatible:
                     raise
 
-            LOGGER.warning("Rich state schema incompatible; trying the minimal query")
+            LOGGER.debug("Rich state schema incompatible; trying the minimal query")
 
             data = await self.client.async_get_states(ids, rich=False)
 
+            LOGGER.warning("Rich state schema incompatible; using the minimal query")
             self.rich_state_supported = False
             return data
 
