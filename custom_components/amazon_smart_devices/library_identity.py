@@ -11,10 +11,10 @@ from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 
-LIBRARY_VERSION = "18.0.4+chlinde.beta2"
-LIBRARY_COMMIT = "369b1d855fe27f8f40bca72d7aecb5d1ec0704b0"
+LIBRARY_VERSION = "18.0.4+chlinde.beta3"
+LIBRARY_COMMIT = "51028f239de0cf261d4b33e8ebf212fc9e9ef5f1"
 SOURCE_HASHES = {
-    "__init__.py": "17f743177b9e34a6fc1e534b02d24e1795ed7b81cbb72100a5718b117d550c28",
+    "__init__.py": "3594fc0ce4e33c291672a3aaf597607caedaf13ff3f4d51a8c6992a1eade26c5",
     "api.py": "9b215961b279cf1da10cd57e34972b3544e6cb797167b91f176268679fc813cf",
     "capabilities.py": "569f383aca0f863e051d0209da136f3828ce6fef18c0742847ab3ab419a53902",
     "const/__init__.py": "ab27153bffbe6717d8a33f518a62e00baa346daaf6c0100cfb70e589cde849cc",
@@ -26,7 +26,7 @@ SOURCE_HASHES = {
     "const/sensors.py": "5e2b441eda1b9b04898f59710bde4d4fca26dcf728ae8093700366882a5e13a9",
     "const/sounds.py": "ecbb69ef839db88c28c6a92399c97589bdc5e2a06a2a5f167ad0876068f5db46",
     "exceptions.py": "88d38ce4051d41a37941770802064fd571c42259f238f72b68e4bd6d7a4d41c9",
-    "http_wrapper.py": "1e212c806dd4de743de2b0164ee70183877bd0a1c337b05a573b31d6c6b7efd4",
+    "http_wrapper.py": "db3a4a34eb509f91eef5b9be1c3008b8ff542cd404f600298181502233f9cec8",
     "implementation/__init__.py": "e8d5bc3c52fb3075ca129ef234e3f68b2b4a423adca2decdc0bff9f6e1f9f81d",
     "implementation/communication.py": "2af58e6c17045d0d6c37e3334dd4c22d735f053387fcaf73c23939fec6cac806",
     "implementation/device.py": "d03c356f018d3814f3fec3e14d1ee9d5905b4cb9d1ce0f8d68549ced440cb610",
@@ -34,7 +34,7 @@ SOURCE_HASHES = {
     "implementation/feature.py": "eeaae5e19b2761be74a16824fb24aa719506f82562893213547cb9ef472a61c6",
     "implementation/feature_property_definitions.py": "ad4a197841b0e3e16b0bfeafe9b65d528f53e633afa63011d842303b94af318c",
     "implementation/history.py": "c493b9c344df27cac657e05e7a43b23923a7bff68e7fbcf1667bfb58d63964a5",
-    "implementation/http2.py": "e0a984fb8886d262160ee37cb0097c38f22d8449507763f9de2c74eac95c6ec6",
+    "implementation/http2.py": "13ecc051630283ea8a865a94ff096cb565af7a0d30520e82ccedc62c4049e993",
     "implementation/media.py": "98c5103de322f7065178b1b8ea39894668e24fc804ace3bd0b00d9dd19a93369",
     "implementation/notification.py": "3760381e399ebdc2af0af5e45d185e548bca41c4f2f548f31a89da4b83409d73",
     "implementation/sensor.py": "0db22510e115f12b6d008f55784b8bc7bd887d82e5c50af4270812b724ed2727",

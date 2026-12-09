@@ -31,7 +31,7 @@ entities.
 ## Install
 
 **Development security branch: not ready for HACS or production installation.**
-The reviewed beta library has the distinct local version `18.0.4+chlinde.beta2`.
+The reviewed beta library has the distinct local version `18.0.4+chlinde.beta3`.
 Use the matching GitHub wheel and integration release ZIP for isolated testing.
 The integration refuses to authenticate unless the reviewed source matches.
 Do not replace Home Assistant's shared library in a production installation.
@@ -67,7 +67,7 @@ Do not replace Home Assistant's shared library in a production installation.
 
 ```
 # Separate development environment only. The adjacent library checkout must
-# be at commit 369b1d855fe27f8f40bca72d7aecb5d1ec0704b0.
+# be at commit 51028f239de0cf261d4b33e8ebf212fc9e9ef5f1.
 uv venv --python 3.14.10
 uv pip install --python .venv/bin/python -r requirements_test.txt ../aioamazondevices
 uv pip check --python .venv/bin/python
