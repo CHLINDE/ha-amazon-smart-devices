@@ -61,3 +61,28 @@ def test_discovery_refuses_echoed_secret() -> None:
         pytest.raises(getpass.GetPassWarning),
     ):
         discover._secret("Secret: ")
+
+
+def test_qs01b_library_read_failure_is_rejected(tmp_path: Path) -> None:
+    """A filesystem failure must never count as a matching source tree."""
+    with patch.object(Path, "rglob", side_effect=OSError("synthetic")):
+        assert not library_matches(tmp_path)
+
+
+@pytest.mark.parametrize("error", [ImportError, OSError, TypeError, ValueError])
+def test_qs01b_identity_lookup_failure_is_rejected(
+    error: type[Exception],
+) -> None:
+    """An unavailable identity check fails closed without leaking error text."""
+    marker = "SYNTHETIC_IDENTITY_ERROR"
+    with (
+        patch(
+            "custom_components.amazon_smart_devices.library_identity.find_spec",
+            side_effect=error(marker),
+        ),
+        pytest.raises(
+            RuntimeError, match="Reviewed aioamazondevices build required"
+        ) as caught,
+    ):
+        require_reviewed_library()
+    assert marker not in str(caught.value)

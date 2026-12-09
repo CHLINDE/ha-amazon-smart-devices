@@ -128,3 +128,131 @@ async def test_push_stops_worker_when_stream_ends(hass: HomeAssistant) -> None:
     finally:
         await push.async_stop()
     client.aclose.assert_awaited_once()
+
+
+async def test_qs01c_duplicate_push_start(hass: HomeAssistant) -> None:
+    """Repeated start requests must not create another HTTP client or worker."""
+    api = MagicMock()
+    stream = asyncio.get_running_loop().create_future()
+    api.start_http2_processing = AsyncMock(return_value=stream)
+    api.stop_http2_processing = AsyncMock()
+    client = MagicMock()
+    client.aclose = AsyncMock()
+    push = PushUpdates(hass, api, lambda _: True, AsyncMock())
+    try:
+        with patch(
+            "custom_components.amazon_smart_devices.push.httpx.AsyncClient",
+            return_value=client,
+        ) as factory:
+            await push.async_start()
+            worker = push._worker
+            await push.async_start()
+        factory.assert_called_once()
+        api.start_http2_processing.assert_awaited_once()
+        assert worker is not None
+        assert push._worker is worker
+    finally:
+        await push.async_stop()
+        stream.cancel()
+    client.aclose.assert_awaited_once()
+
+
+async def test_qs01c_cancelled_start_releases_transport(hass: HomeAssistant) -> None:
+    """Cancellation is propagated after the owned transport is cleaned up."""
+    api = MagicMock()
+    api.start_http2_processing = AsyncMock(side_effect=asyncio.CancelledError)
+    api.stop_http2_processing = AsyncMock()
+    client = MagicMock()
+    client.aclose = AsyncMock()
+    push = PushUpdates(hass, api, lambda _: True, AsyncMock())
+    with (
+        patch(
+            "custom_components.amazon_smart_devices.push.httpx.AsyncClient",
+            return_value=client,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await push.async_start()
+    api.stop_http2_processing.assert_awaited_once()
+    client.aclose.assert_awaited_once()
+    assert not push._active
+    assert push._client is None
+    assert push._stream is None
+    assert push._worker is None
+
+
+async def test_qs01c_refresh_failure_and_worker_exit(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed refresh is sanitized; the worker exits when push is stopped."""
+    refresh = AsyncMock()
+    push = PushUpdates(hass, MagicMock(), lambda _: True, refresh)
+
+    async def fail_and_stop() -> None:
+        push._active = False
+        raise RuntimeError("SYNTHETIC_REFRESH_SECRET")
+
+    refresh.side_effect = fail_and_stop
+    push._active = True
+    await push.async_event("known")
+    # Run the worker directly with no real time delay or network activity.
+    with patch(
+        "custom_components.amazon_smart_devices.push.asyncio.sleep",
+        new_callable=AsyncMock,
+    ):
+        await push._async_worker()
+    refresh.assert_awaited_once()
+    assert not push._pending.is_set()
+    assert not push._active
+    assert "Amazon push refresh failed; polling remains active" in caplog.text
+    assert "SYNTHETIC_REFRESH_SECRET" not in caplog.text
+
+
+async def test_qs01c_stream_done_without_worker(hass: HomeAssistant) -> None:
+    """The completion handler also tolerates a partially initialized transport."""
+    push = PushUpdates(hass, MagicMock(), lambda _: True, AsyncMock())
+    # Exercise the defensive callback state with no worker allocated yet.
+    push._active = True
+    push._pending.set()
+    stream = asyncio.get_running_loop().create_future()
+    stream.cancel()
+    push._stream_done(stream)
+    assert not push._active
+    assert not push._pending.is_set()
+    assert push._worker is None
+
+
+async def test_qs01c_cleanup_errors_are_sanitized(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both shutdown errors are contained without retaining transport references."""
+    api = MagicMock()
+    stream = asyncio.get_running_loop().create_future()
+    api.start_http2_processing = AsyncMock(return_value=stream)
+    api.stop_http2_processing = AsyncMock(
+        side_effect=RuntimeError("SYNTHETIC_SHUTDOWN_SECRET")
+    )
+    client = MagicMock()
+    client.aclose = AsyncMock(side_effect=RuntimeError("SYNTHETIC_CLOSE_SECRET"))
+    push = PushUpdates(hass, api, lambda _: True, AsyncMock())
+    try:
+        with patch(
+            "custom_components.amazon_smart_devices.push.httpx.AsyncClient",
+            return_value=client,
+        ):
+            await push.async_start()
+    finally:
+        await push.async_stop()
+        stream.cancel()
+    api.stop_http2_processing.assert_awaited_once()
+    client.aclose.assert_awaited_once()
+    assert not push._active
+    assert push._worker is None
+    assert push._client is None
+    assert push._stream is None
+    assert "Amazon push shutdown failed" in caplog.text
+    assert "Amazon push client cleanup failed" in caplog.text
+    assert "SYNTHETIC_SHUTDOWN_SECRET" not in caplog.text
+    assert "SYNTHETIC_CLOSE_SECRET" not in caplog.text
+    await push.async_stop()
+    client.aclose.assert_awaited_once()

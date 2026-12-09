@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from unittest.mock import MagicMock, patch
+from importlib.metadata import PackageNotFoundError
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aioamazondevices.exceptions import (
     CannotAuthenticate,
@@ -11,6 +12,7 @@ from aioamazondevices.exceptions import (
     CannotRetrieveData,
 )
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.const import CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import aiohttp_client, device_registry as dr
@@ -22,13 +24,17 @@ from pytest_homeassistant.components.diagnostics import (
 )
 from pytest_homeassistant.typing import ClientSessionGenerator
 
-from custom_components.amazon_smart_devices import async_unload_entry
+from custom_components.amazon_smart_devices import (
+    async_remove_config_entry_device,
+    async_unload_entry,
+)
 from custom_components.amazon_smart_devices.api import (
     AlexaGraphQLError,
     AlexaGraphQLResponseError,
     DeviceKind,
 )
 from custom_components.amazon_smart_devices.const import CONF_LOGIN_DATA, DOMAIN
+from custom_components.amazon_smart_devices.coordinator import SmartDevicesCoordinator
 from custom_components.amazon_smart_devices.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -411,3 +417,217 @@ async def test_diagnostics_uses_only_allowed_cached_data(hass: HomeAssistant) ->
     assert result["last_update_success"] is False
     entry.as_dict.assert_not_called()
     coordinator.client.async_get_phoenix.assert_not_called()
+
+
+async def test_constructor_auth_failure_releases_session(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Constructor failure requires reauth and clears the owned session."""
+    marker = "SYNTHETIC_CONSTRUCTOR_SECRET"
+    session = aiohttp_client.async_create_clientsession(hass)
+    connector = session.connector
+    assert connector is not None
+    session.cookie_jar.update_cookies({"synthetic": "marker"})
+    config_entry.add_to_hass(hass)
+    with (
+        patch(
+            "custom_components.amazon_smart_devices.aiohttp_client.async_create_clientsession",
+            return_value=session,
+        ),
+        patch(
+            "custom_components.amazon_smart_devices.SmartDevicesCoordinator",
+            side_effect=CannotAuthenticate(marker),
+        ),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert session.closed
+    assert not connector.closed
+    assert len(session.cookie_jar) == 0
+    assert marker not in caplog.text
+    assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+    mock_client.list.assert_not_awaited()
+    mock_echo_api.login.login_mode_stored_data.assert_not_awaited()
+    flows = hass.config_entries.flow.async_progress()
+    assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+
+
+async def test_remove_stale_device_only(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Only endpoints absent from the current account may be removed."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    registry = dr.async_get(hass)
+    active = registry.async_get_device_by_identifier(
+        identifier=(DOMAIN, PLUG_ID),
+        config_entry_id=config_entry.entry_id,
+    )
+    assert active is not None
+    stale = registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={(DOMAIN, "synthetic-stale-endpoint")},
+    )
+    foreign = registry.async_get_or_create(
+        config_entry_id=config_entry.entry_id,
+        identifiers={("synthetic_other_domain", PLUG_ID)},
+    )
+    assert not await async_remove_config_entry_device(hass, config_entry, active)
+    assert await async_remove_config_entry_device(hass, config_entry, stale)
+    assert await async_remove_config_entry_device(hass, config_entry, foreign)
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.parametrize("username", [None, " "])
+async def test_qs01c_invalid_stored_username(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    config_entry: MockConfigEntry,
+    username: str | None,
+) -> None:
+    """Reject invalid saved usernames before any Amazon authentication."""
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, data={**config_entry.data, CONF_USERNAME: username}
+    )
+    with pytest.raises(CannotAuthenticate, match="Invalid stored Amazon username"):
+        SmartDevicesCoordinator(hass, config_entry, MagicMock())
+    mock_echo_api.login.login_mode_stored_data.assert_not_awaited()
+
+
+async def test_qs01c_stored_login_connection_failure(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A transient login failure retries setup without replacing saved tokens."""
+    marker = "SYNTHETIC_LOGIN_ERROR_SECRET"
+    mock_echo_api.login.login_mode_stored_data.side_effect = CannotConnect(marker)
+    config_entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(config_entry.entry_id)
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+    mock_client.list.assert_not_awaited()
+    assert marker not in caplog.text
+
+
+async def test_qs01c_discovery_auth_failure(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """An authentication failure during initial discovery requests reauth."""
+    mock_client.list.side_effect = CannotAuthenticate("synthetic")
+    config_entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(config_entry.entry_id)
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+    assert [
+        flow["context"]["source"] for flow in hass.config_entries.flow.async_progress()
+    ] == [SOURCE_REAUTH]
+    mock_client.get.assert_not_awaited()
+
+
+async def test_qs01c_rediscovery_failure_and_empty_account(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keep devices on transient failure, then accept an empty successful list."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    try:
+        devices = deepcopy(coordinator.devices)
+        kinds = dict(coordinator.kinds)
+        discovery_time = coordinator._last_discovery
+        mock_client.list.side_effect = CannotConnect("SYNTHETIC_DISCOVERY_SECRET")
+        await coordinator._async_discover()
+        assert coordinator.devices == devices
+        assert coordinator.kinds == kinds
+        assert coordinator._last_discovery == discovery_time
+        assert "Device re-discovery failed" in caplog.text
+        assert "SYNTHETIC_DISCOVERY_SECRET" not in caplog.text
+
+        mock_client.list.reset_mock()
+        mock_client.list.side_effect = None
+        mock_client.list.return_value = []
+        mock_client.get.return_value = {}
+        coordinator._last_discovery = None
+        assert await coordinator._async_update_data() == {}
+        mock_client.list.assert_awaited_once()
+        mock_client.get.assert_awaited_with([], rich=True)
+        assert not coordinator.devices
+        assert not coordinator.kinds
+        assert coordinator._last_discovery is not None
+        assert "No supported device among 0 Alexa endpoints" in caplog.text
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_qs01c_duplicate_push_start_and_unchanged_snapshot(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Do not start a second push worker or rewrite unchanged login data."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    coordinator = config_entry.runtime_data
+    try:
+        existing = coordinator._push
+        assert existing is not None
+        with patch.object(existing, "async_start", new_callable=AsyncMock) as start:
+            await coordinator.async_start_push()
+            start.assert_not_awaited()
+        assert coordinator._push is existing
+        mock_echo_api.login_data_snapshot.return_value = deepcopy(LOGIN_DATA)
+        with patch.object(hass.config_entries, "async_update_entry") as update:
+            assert coordinator._accept_push(None)
+            update.assert_not_called()
+        assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+        assert coordinator._push_entry_data == config_entry.data
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_qs01e_diagnostics_without_library_metadata(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Missing package metadata must not prevent a safe cached diagnostic export."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    try:
+        mock_client.list.reset_mock()
+        mock_client.get.reset_mock()
+        with patch(
+            "custom_components.amazon_smart_devices.diagnostics.version",
+            side_effect=PackageNotFoundError("aioamazondevices"),
+        ) as package_version:
+            result = await async_get_config_entry_diagnostics(hass, config_entry)
+        package_version.assert_called_once_with("aioamazondevices")
+        assert result["aioamazondevices_version"] == "unknown"
+        assert result["last_update_success"] is True
+        assert result["device_kinds"] == ["smart_plug", "thermostat"]
+        assert "refresh_token" not in repr(result)
+        mock_client.list.assert_not_awaited()
+        mock_client.get.assert_not_awaited()
+        config_entry.runtime_data.client.async_get_phoenix.assert_not_awaited()
+    finally:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)

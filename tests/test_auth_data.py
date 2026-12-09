@@ -65,3 +65,21 @@ def test_untrusted_site() -> None:
         snapshot_login_data(
             {"customer_info": {"user_id": "u"}, "site": "https://example.invalid"}
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"expires": True},
+        {"expires": "1234"},
+        {"expires": 10**400},
+        {"device_info": []},
+        {"store_authentication_cookie": "invalid"},
+    ],
+)
+def test_qs01b_invalid_expiration_and_nested_fields(
+    invalid_fields: dict[str, object],
+) -> None:
+    """Reject invalid credential metadata before a snapshot can be stored."""
+    with pytest.raises(CannotRetrieveData, match="Invalid Amazon"):
+        snapshot_login_data({"customer_info": {"user_id": "u"}, **invalid_fields})

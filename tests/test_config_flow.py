@@ -429,3 +429,119 @@ async def test_abandoned_challenge_expires(
         result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
         assert result["step_id"] == "user"
         mock_login.async_submit_otp.assert_not_awaited()
+
+
+async def test_reauth_credentials_failure_recovers(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Rejected reauth credentials leave existing tokens intact and allow retry."""
+    config_entry.add_to_hass(hass)
+    mock_login.async_submit_credentials.side_effect = InvalidCredentials("synthetic")
+    result = await config_entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_PASSWORD: "wrong"}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert config_entry.data[CONF_LOGIN_DATA] == LOGIN_DATA
+    mock_login.discard.assert_called_once()
+    mock_login.async_submit_otp.assert_not_awaited()
+    mock_client.list.assert_not_awaited()
+
+    mock_login.async_submit_credentials.side_effect = None
+    renewed = LOGIN_DATA | {"access_token": "synthetic-renewed"}
+    mock_login.async_submit_otp.return_value = renewed
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_PASSWORD: "pw"}
+    )
+    assert result["step_id"] == "otp"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert config_entry.data[CONF_LOGIN_DATA] == renewed
+    assert CONF_PASSWORD not in config_entry.data
+
+
+async def test_unsupported_otp_retry_restarts_credentials(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """A login without reusable OTP challenge must restart authentication."""
+    mock_login.supported = False
+    mock_login.async_submit_otp.side_effect = InvalidOtp("synthetic")
+    session = MagicMock()
+    with patch(
+        "custom_components.amazon_smart_devices.config_flow.aiohttp_client.async_create_clientsession",
+        return_value=session,
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], CREDENTIALS
+        )
+        assert result["step_id"] == "otp"
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "user"
+        assert result["errors"] == {"base": "invalid_otp"}
+        mock_login.discard.assert_called_once()
+        session.cookie_jar.clear.assert_called_once()
+        session.detach.assert_called_once()
+        mock_client.list.assert_not_awaited()
+
+    mock_login.async_submit_otp.side_effect = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], CREDENTIALS
+    )
+    assert result["step_id"] == "otp"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {CONF_USERNAME: TEST_USERNAME, CONF_LOGIN_DATA: LOGIN_DATA}
+
+
+async def test_stale_expiry_callback_preserves_new_challenge(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    mock_login: MagicMock,
+) -> None:
+    """A superseded timer cannot discard the current OTP challenge."""
+    mock_login.async_submit_otp.side_effect = [InvalidOtp("synthetic"), LOGIN_DATA]
+    session = MagicMock()
+    with (
+        patch(
+            "custom_components.amazon_smart_devices.config_flow.aiohttp_client.async_create_clientsession",
+            return_value=session,
+        ),
+        patch(
+            "custom_components.amazon_smart_devices.config_flow.async_call_later",
+        ) as schedule,
+    ):
+        result = await _start(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], CREDENTIALS
+        )
+        old_callback = schedule.call_args.args[2]
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], CODE)
+        assert result["step_id"] == "otp"
+        assert result["errors"] == {"base": "invalid_otp"}
+        assert schedule.call_count == 2
+        assert schedule.call_args.args[2] is not old_callback
+
+        await old_callback(None)
+        mock_login.discard.assert_not_called()
+        session.detach.assert_not_called()
+        session.cookie_jar.clear.assert_not_called()
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_CODE: "654321"}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        mock_login.async_submit_credentials.assert_awaited_once()
+        mock_login.discard.assert_called_once()
+        session.detach.assert_called_once()

@@ -30,6 +30,7 @@ from custom_components.amazon_smart_devices.api import (
     AlexaGraphQLResponseError,
     AlexaSmartHomeClient,
     DeviceKind,
+    _temperature,
     allowed_range,
     auto_setpoints,
     current_temperature,
@@ -2282,3 +2283,59 @@ def test_duplicate_stage_and_limits_are_unknown() -> None:
     assert (
         allowed_range(_scalar_state("thermostat", [bounds, bounds]), "heating") is None
     )
+
+
+def test_qs01e_temperature_property_error() -> None:
+    """Even a valid numerical temperature is unknown when its property failed."""
+    healthy = {"value": {"value": 20, "scale": "CELSIUS"}}
+    assert _temperature(healthy) == (20.0, "CELSIUS")
+    assert _temperature({**healthy, "error": {"type": "synthetic"}}) is None
+
+
+def test_qs01e_unknown_temperature_range_kind() -> None:
+    """Reject an unsupported range kind, even when it contains valid limits."""
+    limits = {
+        "minimum": {"value": 10, "scale": "CELSIUS"},
+        "maximum": {"value": 30, "scale": "CELSIUS"},
+    }
+    state = {
+        "features": [
+            {
+                "name": "thermostat",
+                "properties": [
+                    {
+                        "thermostatAllowedTemperatureRangeValue": {
+                            "heating": limits,
+                            "unsupported": limits,
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+    assert allowed_range(state, "heating") == (10.0, 30.0)
+    assert allowed_range(state, "unsupported") is None
+
+
+async def test_qs01e_state_errors_without_endpoints(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty endpoint list with errors is a failure, not a valid empty state."""
+    marker = "SYNTHETIC_GRAPHQL_ERROR"
+    response = {
+        "data": {"listEndpoints": {"endpoints": []}},
+        "errors": [{"message": marker}],
+    }
+    client = AlexaSmartHomeClient(MagicMock())
+    with (
+        patch.object(client, "_graphql", AsyncMock(return_value=response)) as request,
+        pytest.raises(AlexaGraphQLError) as caught,
+    ):
+        await client.async_get_states(["synthetic-endpoint"])
+    request.assert_awaited_once_with(
+        QUERY_STATE_RICH, {"endpointIds": ["synthetic-endpoint"]}
+    )
+    assert caught.value.error_count == 1
+    assert marker not in str(caught.value)
+    assert marker not in repr(caught.value)
+    assert marker not in caplog.text

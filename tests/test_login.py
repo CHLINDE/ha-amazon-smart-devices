@@ -294,3 +294,58 @@ async def test_one_shot_failure_requires_new_instance() -> None:
     with pytest.raises(CannotAuthenticate):
         await login.async_submit_otp("654321")
     api.login.login_mode_interactive.assert_awaited_once()
+
+
+@pytest.mark.parametrize("error", [OSError, ImportError, TypeError])
+def test_qs01b_unavailable_fingerprint_disables_mirrored_login(
+    error: type[Exception],
+) -> None:
+    """Unavailable source cannot authorize use of the mirrored login."""
+    with patch.object(login_mod.inspect, "getsource", side_effect=error("synthetic")):
+        assert login_fingerprint() is None
+        assert isinstance(create_login(MagicMock()), OneShotLogin)
+
+
+async def test_qs01b_untrusted_otp_response_url() -> None:
+    """An off-origin OTP response cannot receive credentials or an OTP."""
+    api = _api([])
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://example.invalid/ap/signin"), soup(OTP_PAGE))
+    )
+    login = TwoStepLogin(api)
+    with pytest.raises(CannotAuthenticate, match="Untrusted Amazon OTP page"):
+        await login.async_submit_credentials()
+    api._session_state_data.clear_login_password.assert_called()
+    api._http_wrapper.session_request.assert_not_called()
+    assert login._verifier is None
+    assert login._otp_page is None
+    assert login._otp_url is None
+
+
+async def test_qs01b_blank_otp_is_rejected_before_request() -> None:
+    """An empty code is rejected without consuming a valid challenge."""
+    api = _api([])
+    api.login._oauth_login = AsyncMock(
+        return_value=(URL("https://www.amazon.com/ap/signin"), soup(OTP_PAGE))
+    )
+    login = TwoStepLogin(api)
+    await login.async_submit_credentials()
+    try:
+        with pytest.raises(InvalidOtp, match="Amazon one-time code is required"):
+            await login.async_submit_otp("   ")
+        api._http_wrapper.session_request.assert_not_called()
+        assert login._otp_page is not None
+        assert login._verifier is not None
+    finally:
+        login.discard()
+
+
+async def test_qs01b_discarded_one_shot_cannot_restart() -> None:
+    """A discarded one-shot instance must never restart authentication."""
+    api = _api([])
+    login = OneShotLogin(api)
+    login.discard()
+    with pytest.raises(CannotAuthenticate, match="Start a new Amazon login"):
+        await login.async_submit_credentials()
+    api.login.login_mode_interactive.assert_not_called()
+    api._session_state_data.clear_login_password.assert_called_once()

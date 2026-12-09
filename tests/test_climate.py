@@ -17,6 +17,7 @@ from homeassistant.components.climate import (
 from homeassistant.const import ATTR_ENTITY_ID, ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.restore_state import RestoredExtraData
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
@@ -24,6 +25,9 @@ from pytest_homeassistant.common import MockConfigEntry
 from custom_components.amazon_smart_devices.api import THERMOSTAT_FEATURE
 from custom_components.amazon_smart_devices.climate import (
     AmazonThermostat,
+    _convert,
+    _finite,
+    _range_scale,
     _restore_remembered,
 )
 
@@ -474,3 +478,228 @@ async def test_climate_command_error_is_sanitized(
     assert error.__context__ is None
     assert error.translation_placeholders == {"error": "Amazon command failed"}
     assert entity.endpoint_state is before
+
+
+def test_qs01d_temperature_overflow_and_unknown_scale() -> None:
+    """Reject non-representable numbers and unsupported temperature scales."""
+    assert _finite(10**400) is None
+    assert _convert(20, "KELVIN", "CELSIUS") is None
+    assert _convert(20, "CELSIUS", "KELVIN") is None
+    assert _convert(1e308, "CELSIUS", "FAHRENHEIT") is None
+
+
+def test_qs01d_range_scale_defensive_schema() -> None:
+    """Missing or malformed range metadata must not invent a temperature scale."""
+    assert _range_scale(None, "heating") is None
+    assert _range_scale({"features": {}}, "heating") is None
+    invalid = {
+        "features": [
+            None,
+            {"name": "temperatureSensor"},
+            {"name": "thermostat", "properties": None},
+            {
+                "name": "thermostat",
+                "properties": [None, {"name": "targetSetpoint"}],
+            },
+        ]
+    }
+    assert _range_scale(invalid, "heating") is None
+    minimum = {"value": 5}
+    valid = {
+        "features": [
+            {
+                "name": "thermostat",
+                "properties": [
+                    {
+                        "thermostatAllowedTemperatureRangeValue": {
+                            "heating": {"minimum": minimum, "maximum": {"value": 30}}
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+    assert _range_scale(valid, "heating") is None
+    minimum["scale"] = "celsius"
+    assert _range_scale(valid, "heating") == "CELSIUS"
+
+
+async def test_qs01d_restore_last_extra_data(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Restore the previous cooling setpoint from the explicit Celsius schema."""
+    extra = RestoredExtraData({"setpoint_scale": "CELSIUS", "cool": 24.0})
+    with patch.object(
+        AmazonThermostat, "async_get_last_extra_data", AsyncMock(return_value=extra)
+    ) as restore:
+        await _setup(hass, config_entry)
+    restore.assert_awaited_once()
+    with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
+        await hass.services.async_call(
+            CLIMATE_DOMAIN,
+            SERVICE_SET_HVAC_MODE,
+            {ATTR_ENTITY_ID: ENTITY_ID, ATTR_HVAC_MODE: HVACMode.COOL},
+            blocking=True,
+        )
+    assert command.await_count == 2
+    command.assert_awaited_with(
+        THERMO_ID,
+        THERMOSTAT_FEATURE,
+        "setTargetSetpoint",
+        {"targetSetpoint": {"value": pytest.approx(75.2), "scale": "FAHRENHEIT"}},
+    )
+
+
+async def test_qs01d_remembered_values_survive_incomplete_state(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Missing and invalid setpoints do not overwrite known remembered values."""
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    entity = AmazonThermostat(coordinator, THERMO_ID)
+    entity.hass = hass
+    entity._remember_current()
+    before = entity.extra_restore_state_data.as_dict()
+    assert before == {"setpoint_scale": "CELSIUS", "heat": 20.0}
+    mode = {"name": "thermostatMode", "thermostatModeValue": "HEAT"}
+    props = [mode]
+    state = {"features": [{"name": "thermostat", "properties": props}]}
+    coordinator.data = {**coordinator.data, THERMO_ID: state}
+    entity._remember_current()
+    mode["thermostatModeValue"] = "AUTO"
+    entity._remember_current()
+    mode["thermostatModeValue"] = "OFF"
+    entity._remember_current()
+    entity._remember("heat", (20, "KELVIN"))
+    assert entity.extra_restore_state_data.as_dict() == before
+    props.extend(
+        [
+            {"name": "lowerSetpoint", "value": {"value": 20, "scale": "CELSIUS"}},
+            {"name": "upperSetpoint", "value": {"value": 24, "scale": "CELSIUS"}},
+        ]
+    )
+    # With no single target, an available pair supplies the reported scale.
+    assert entity.native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert entity.native_target_temperature_low == 20
+    assert entity.native_target_temperature_high == 24
+
+
+async def test_qs01d_hvac_off_and_cooling(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Distinguish a switched-off thermostat from active cooling."""
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    entity = AmazonThermostat(coordinator, THERMO_ID)
+    entity.hass = hass
+    mode = {"name": "thermostatMode", "thermostatModeValue": "OFF"}
+    coordinator.data = {
+        **coordinator.data,
+        THERMO_ID: {
+            "features": [
+                {"name": "thermostat", "properties": [mode]},
+                {
+                    "name": "hvac",
+                    "properties": [
+                        {"name": "coolerStage", "coolerStageValue": {"value": "ON"}},
+                        {
+                            "name": "primaryHeaterStage",
+                            "primaryHeaterStageValue": {"value": "OFF"},
+                        },
+                    ],
+                },
+            ]
+        },
+    }
+    assert entity.hvac_action is HVACAction.OFF
+    mode["thermostatModeValue"] = "COOL"
+    assert entity.hvac_action is HVACAction.COOLING
+
+
+async def test_qs01d_overflowing_temperature_limits(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Finite Celsius metadata can still overflow when converted to Fahrenheit."""
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    entity = AmazonThermostat(coordinator, THERMO_ID)
+    entity.hass = hass
+    state = entity.endpoint_state
+    assert state is not None
+    state["features"][0]["properties"].append(
+        {
+            "name": "allowedRange",
+            "thermostatAllowedTemperatureRangeValue": {
+                "heating": {
+                    "minimum": {"value": 5, "scale": "CELSIUS"},
+                    "maximum": {"value": 1e308, "scale": "CELSIUS"},
+                }
+            },
+        }
+    )
+    assert entity._limits("heating") is None
+    assert entity.max_temp < 1000
+
+
+async def test_qs01d_auto_mode_requests_refresh_and_empty_command_is_noop(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Auto needs a cloud refresh; an empty temperature request sends nothing."""
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    entity = AmazonThermostat(coordinator, THERMO_ID)
+    entity.hass = hass
+    with (
+        patch(SET_FEATURE, AsyncMock(return_value={})) as command,
+        patch.object(coordinator, "async_request_refresh", AsyncMock()) as refresh,
+    ):
+        await entity.async_set_temperature()
+        command.assert_not_awaited()
+        await entity.async_set_hvac_mode(HVACMode.HEAT_COOL)
+        await hass.async_block_till_done()
+        command.assert_awaited_once_with(
+            THERMO_ID,
+            THERMOSTAT_FEATURE,
+            "setThermostatMode",
+            {"thermostatMode": "AUTO"},
+        )
+        refresh.assert_awaited_once()
+    assert not entity._switching
+
+
+async def test_qs01d_skip_invalid_or_unchanged_remembered_setpoint(
+    hass: HomeAssistant,
+    mock_echo_api: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Skip remembered targets outside limits or equal to the current target."""
+    await _setup(hass, config_entry)
+    entity = AmazonThermostat(config_entry.runtime_data, THERMO_ID)
+    entity.hass = hass
+    state = entity.endpoint_state
+    assert state is not None
+    assert entity.native_target_temperature == 68
+    with patch(SET_FEATURE, AsyncMock(return_value={})) as command:
+        entity._remembered["heat"] = 500.0
+        await entity._async_restore_setpoint("HEAT", state)
+        command.assert_not_awaited()
+        entity._remembered["heat"] = 20.0
+        await entity._async_restore_setpoint("HEAT", state)
+        command.assert_not_awaited()
+    assert entity.endpoint_state is state
